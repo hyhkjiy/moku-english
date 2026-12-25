@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Local HTTP status bridge (default 127.0.0.1:18790) for Moku English."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from state import MokuState, VALID_MODES, VALID_MOODS
+
+MAX_BODY_BYTES = 16 * 1024
+MAX_TOOL_RESPONSE_BYTES = 1200
+
+
+def read_mem_avail_mb() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return kb // 1024
+    except Exception:
+        return None
+    return None
+
+
+def _encode_json(payload: dict[str, Any], max_bytes: int | None = None) -> bytes:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if max_bytes is None or len(raw) <= max_bytes:
+        return raw
+    trimmed = dict(payload)
+    if "review_cards" in trimmed and isinstance(trimmed["review_cards"], list):
+        trimmed["review_cards"] = trimmed["review_cards"][:1]
+        raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+        if len(raw) <= max_bytes:
+            return raw
+    for key in ("topic", "summary", "phrase", "error"):
+        if key in trimmed and isinstance(trimmed[key], str) and len(trimmed[key]) > 48:
+            trimmed[key] = trimmed[key][:45] + "..."
+            raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+            if len(raw) <= max_bytes:
+                return raw
+    fallback = {"ok": bool(payload.get("ok", True)), "truncated": True}
+    return json.dumps(fallback, ensure_ascii=False).encode("utf-8")
+
+
+def _make_handler(state: MokuState, quiet: bool):
+    class MokuBridgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            if quiet:
+                return
+            sys.stderr.write(f"[bridge] {format % args}\n")
+
+        def _send_json(self, status: int, payload: dict[str, Any], is_tool: bool = False) -> None:
+            limit = MAX_TOOL_RESPONSE_BYTES if is_tool else None
+            body = _encode_json(payload, max_bytes=limit)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _parse_tool_body(self) -> dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                raise ValueError("Invalid Content-Length header")
+            if length < 0 or length > MAX_BODY_BYTES:
+                raise ValueError(f"Request body exceeds {MAX_BODY_BYTES} bytes")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            if not raw.strip():
+                return {}
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            if isinstance(parsed.get("arguments"), dict):
+                return parsed["arguments"]
+            return parsed
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if path == "/health":
+                snap = state.snapshot()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "mood": snap["mood"],
+                        "phrase": snap["phrase"],
+                        "mode": snap["mode"],
+                        "fps": snap["fps"],
+                        "streak_days": snap["streak_days"],
+                        "uptime_s": snap["uptime_s"],
+                        "mem_avail_mb": read_mem_avail_mb(),
+                    },
+                )
+                return
+            if path == "/state":
+                self._send_json(200, state.snapshot())
+                return
+            self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            try:
+                args = self._parse_tool_body()
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=path.startswith("/tools/"))
+                return
+
+            if path == "/tools/set_moku_mood":
+                mood = args.get("mood")
+                phrase = args.get("phrase")
+                if not isinstance(mood, str) or not mood.strip():
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "mood is required", "valid_moods": list(VALID_MOODS)},
+                        is_tool=True,
+                    )
+                    return
+                if phrase is not None and not isinstance(phrase, str):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "phrase must be a string"},
+                        is_tool=True,
+                    )
+                    return
+                try:
+                    res = state.set_mood(mood, phrase)
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": str(exc), "valid_moods": list(VALID_MOODS)},
+                        is_tool=True,
+                    )
+                    return
+                self._send_json(200, res, is_tool=True)
+                return
+
+            if path == "/tools/get_today_mission":
+                self._send_json(200, state.get_today_mission(), is_tool=True)
+                return
+
+            if path == "/tools/log_english_tip":
+                user_said = args.get("user_said")
+                native_way = args.get("native_way")
+                reason = args.get("reason", "")
+                if not isinstance(user_said, str) or not isinstance(native_way, str):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "user_said and native_way must be strings"},
+                        is_tool=True,
+                    )
+                    return
+                try:
+                    res = state.log_english_tip(user_said, native_way, str(reason or ""))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
+                    return
+                self._send_json(200, res, is_tool=True)
+                return
+
+            if path == "/tools/finish_session":
+                summary = args.get("summary")
+                mode = args.get("mode", "audio")
+                if not isinstance(summary, str):
+                    self._send_json(400, {"ok": False, "error": "summary must be a string"}, is_tool=True)
+                    return
+                try:
+                    res = state.finish_session(summary, str(mode or "audio"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
+                    return
+                self._send_json(200, res, is_tool=True)
+                return
+
+            if path == "/control":
+                action = str(args.get("action") or "").strip().lower()
+                if action == "open_flashcard":
+                    self._send_json(200, state.set_mode("flashcard"))
+                elif action == "close_flashcard":
+                    self._send_json(200, state.set_mode("desk"))
+                elif action == "next_card":
+                    card = state.next_flashcard()
+                    self._send_json(200, {"ok": True, "card": card})
+                elif action == "master_card":
+                    self._send_json(200, state.master_current_flashcard())
+                elif action == "cycle_mood":
+                    self._send_json(200, state.cycle_mood())
+                elif action == "set_mode":
+                    try:
+                        res = state.set_mode(str(args.get("mode") or ""))
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc), "valid_modes": list(VALID_MODES)})
+                        return
+                    self._send_json(200, res)
+                else:
+                    self._send_json(400, {"ok": False, "error": f"Unknown control action: {action!r}"})
+                return
+
+            self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
+
+    return MokuBridgeHandler
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class MokuBridgeServer:
+    """Background HTTP server wrapping MokuState."""
+
+    def __init__(
+        self,
+        state: MokuState,
+        host: str | None = None,
+        port: int | None = None,
+        quiet: bool = True,
+    ) -> None:
+        self.state = state
+        self.host = host if host is not None else os.environ.get("MOKU_BRIDGE_HOST", "127.0.0.1")
+        self.port = int(port) if port is not None else int(os.environ.get("MOKU_BRIDGE_PORT", "18790"))
+        self.quiet = quiet
+        self._server: _ReusableThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def address(self) -> tuple[str, int]:
+        if self._server is None:
+            return (self.host, self.port)
+        host, port = self._server.server_address[:2]
+        return (str(host), int(port))
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        handler = _make_handler(self.state, self.quiet)
+        self._server = _ReusableThreadingHTTPServer((self.host, self.port), handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            name="moku-bridge",
+            daemon=True,
+        )
+        self._thread.start()
+        time.sleep(0.01)
+
+    def stop(self) -> None:
+        server = self._server
+        thread = self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None:
+            thread.join(timeout=2.0)

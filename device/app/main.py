@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Moku English M1 fullscreen player and local status bridge for MaixCAM2."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import signal
+import sys
+import time
+import traceback
+import urllib.request
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from bridge import MokuBridgeServer
+from state import MokuState, VALID_MOODS
+
+W, H = 640, 480
+SPRITE_SIZE = 260
+SPRITE_X = (W - SPRITE_SIZE) // 2  # 190
+SPRITE_Y = 46
+
+FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
+BUSY_FILE = Path("/maixapp/modelbest/run/busy")
+FRAMES_DIR = SCRIPT_DIR / "frames"
+MANIFEST_PATH = FRAMES_DIR / "manifest.json"
+
+# Hit regions (x, y, w, h)
+RECT_EXIT = (560, 6, 68, 34)
+RECT_BACK = (548, 6, 80, 34)
+RECT_SPRITE = (SPRITE_X, SPRITE_Y, SPRITE_SIZE, SPRITE_SIZE)
+RECT_BUBBLE = (24, 314, 592, 68)
+RECT_BTN_AUDIO = (24, 396, 186, 68)
+RECT_BTN_OMNI = (227, 396, 186, 68)
+RECT_BTN_CARD = (430, 396, 186, 68)
+RECT_CARD_BOX = (24, 54, 592, 328)
+RECT_BTN_MASTER = (24, 396, 288, 68)
+RECT_BTN_NEXT = (328, 396, 288, 68)
+
+
+def in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
+    rx, ry, rw, rh = rect
+    return rx <= x <= rx + rw and ry <= y <= ry + rh
+
+
+def write_busy() -> None:
+    try:
+        BUSY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        BUSY_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_busy() -> None:
+    try:
+        if BUSY_FILE.exists() and BUSY_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            BUSY_FILE.unlink()
+    except OSError:
+        pass
+
+
+def _init_colors(image_mod) -> dict[str, Any]:
+    rgb = image_mod.Color.from_rgb
+    return {
+        "bg": rgb(250, 246, 238),             # #FAF6EE warm paper
+        "surface": rgb(242, 235, 223),        # #F2EBDF
+        "surface_press": rgb(228, 217, 200),  # #E4D9C8
+        "card": rgb(255, 253, 248),           # #FFFDF8
+        "border": rgb(216, 206, 192),         # #D8CEC0
+        "ink": rgb(24, 25, 28),               # #18191C
+        "muted": rgb(108, 104, 98),           # #6C6862
+        "charcoal": rgb(47, 50, 56),          # #2F3238
+        "charcoal_press": rgb(28, 30, 34),
+        "flame": rgb(226, 98, 54),            # #E26236
+        "flame_press": rgb(196, 78, 38),
+        "sage": rgb(54, 148, 102),            # #369466
+        "sage_press": rgb(40, 118, 80),
+        "danger": rgb(194, 72, 68),           # #C24844
+        "white": rgb(255, 253, 249),
+    }
+
+
+def _text_size(image_mod, text: str, scale: float) -> tuple[int, int]:
+    if not text:
+        return (0, int(28 * scale))
+    sz = image_mod.string_size(text, scale=scale)
+    return (int(sz[0]), int(sz[1]))
+
+
+def _wrap_text(image_mod, text: str, max_width: int, scale: float, max_lines: int = 2) -> list[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    if _text_size(image_mod, text, scale)[0] <= max_width:
+        return [text]
+
+    lines: list[str] = []
+    words = text.split(" ")
+    if len(words) > 1:
+        cur = ""
+        for word in words:
+            cand = f"{cur} {word}".strip() if cur else word
+            if _text_size(image_mod, cand, scale)[0] <= max_width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                    cur = word
+                else:
+                    # Single long word: hard-split by char
+                    chunk = ""
+                    for ch in word:
+                        if _text_size(image_mod, chunk + ch, scale)[0] <= max_width:
+                            chunk += ch
+                        else:
+                            if chunk:
+                                lines.append(chunk)
+                            chunk = ch
+                    cur = chunk
+                if len(lines) >= max_lines:
+                    break
+        if cur and len(lines) < max_lines:
+            lines.append(cur)
+    else:
+        cur = ""
+        for ch in text:
+            if _text_size(image_mod, cur + ch, scale)[0] <= max_width:
+                cur += ch
+            else:
+                if cur:
+                    lines.append(cur)
+                    if len(lines) >= max_lines:
+                        cur = ""
+                        break
+                cur = ch
+        if cur and len(lines) < max_lines:
+            lines.append(cur)
+
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+    if lines and _text_size(image_mod, lines[-1], scale)[0] > max_width:
+        s = lines[-1]
+        while len(s) > 1 and _text_size(image_mod, s + "...", scale)[0] > max_width:
+            s = s[:-1]
+        lines[-1] = s.rstrip() + "..."
+    return lines
+
+
+def _draw_centered_text(canvas, image_mod, cx: int, y: int, text: str, color, scale: float) -> int:
+    tw, th = _text_size(image_mod, text, scale)
+    tx = int(cx - tw / 2)
+    canvas.draw_string(tx, int(y), text, color, scale=scale, wrap=False)
+    return th
+
+
+def _draw_box(canvas, rect: tuple[int, int, int, int], fill, border=None, border_w: int = 2) -> None:
+    x, y, w, h = rect
+    canvas.draw_rect(x, y, w, h, fill, thickness=-1)
+    if border is not None:
+        canvas.draw_rect(x, y, w, h, border, thickness=border_w)
+
+
+class FrameCache:
+    """LRU cache for decoded MaixPy RGB888 PNG frame sequences."""
+
+    def __init__(self, frames_dir: Path, image_mod, max_moods: int = 4) -> None:
+        self.frames_dir = frames_dir
+        self.image_mod = image_mod
+        self.max_moods = max(1, int(max_moods))
+        manifest_path = frames_dir / "manifest.json"
+        if not manifest_path.exists():
+            raise FileNotFoundError(f"Missing frames manifest: {manifest_path}")
+        self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.moods_meta: dict[str, Any] = self.manifest.get("moods", {})
+        self._cache: OrderedDict[str, list[tuple[Any, int]]] = OrderedDict()
+
+    def get_frames(self, mood: str) -> list[tuple[Any, int]]:
+        key = mood if mood in self.moods_meta else ("happy" if "happy" in self.moods_meta else next(iter(self.moods_meta)))
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+
+        meta = self.moods_meta[key]
+        fmt_rgb = self.image_mod.Format.FMT_RGB888
+        loaded: list[tuple[Any, int]] = []
+        for entry in meta.get("frames", []):
+            fpath = self.frames_dir / entry["file"]
+            dur_ms = max(40, int(entry.get("duration_ms") or 180))
+            img = self.image_mod.load(str(fpath), fmt_rgb)
+            if img is None:
+                raise RuntimeError(f"Failed to load frame: {fpath}")
+            if img.format() != fmt_rgb:
+                img = img.to_format(fmt_rgb)
+            loaded.append((img, dur_ms))
+
+        if not loaded:
+            raise RuntimeError(f"No frames loaded for mood: {key}")
+
+        self._cache[key] = loaded
+        evicted = False
+        while len(self._cache) > self.max_moods:
+            self._cache.popitem(last=False)
+            evicted = True
+        if evicted:
+            gc.collect()
+        return loaded
+
+
+class MokuDeviceApp:
+    def __init__(self) -> None:
+        from maix import app, display, image, touchscreen
+
+        self.app = app
+        self.display = display
+        self.image = image
+        self.touchscreen = touchscreen
+
+        if Path(FONT_PATH).exists():
+            image.load_font("zh", FONT_PATH, size=28)
+            image.set_default_font("zh")
+        self.c = _init_colors(image)
+
+        self.state = MokuState()
+        self.bridge = MokuBridgeServer(self.state, quiet=True)
+        self.frames = FrameCache(FRAMES_DIR, image, max_moods=4)
+
+        self.disp = display.Display(W, H, image.Format.FMT_RGB888)
+        self.ts = touchscreen.TouchScreen()
+        self.canvas = image.Image(W, H, image.Format.FMT_RGB888)
+
+        self._stop_requested = False
+        self._was_pressed = False
+        self._press_pos = (0, 0)
+        self._pressed_btn: str | None = None
+
+        self._cur_mood = ""
+        self._frame_idx = 0
+        self._frame_next_at = 0.0
+
+    def _request_stop(self, _signum=None, _frame=None) -> None:
+        self._stop_requested = True
+
+    def _hit_button(self, x: int, y: int, mode: str) -> str | None:
+        if mode == "flashcard":
+            if in_rect(x, y, RECT_BACK):
+                return "back"
+            if in_rect(x, y, RECT_BTN_MASTER):
+                return "master"
+            if in_rect(x, y, RECT_BTN_NEXT):
+                return "next"
+            return None
+
+        if in_rect(x, y, RECT_EXIT):
+            return "exit"
+        if in_rect(x, y, RECT_BTN_AUDIO):
+            return "audio"
+        if in_rect(x, y, RECT_BTN_OMNI):
+            return "omni"
+        if in_rect(x, y, RECT_BTN_CARD) or in_rect(x, y, RECT_SPRITE) or in_rect(x, y, RECT_BUBBLE):
+            return "open_card"
+        return None
+
+    def _handle_button_release(self, btn: str | None) -> bool:
+        if btn is None:
+            return False
+        if btn == "exit":
+            return True
+        if btn == "back":
+            self.state.set_mode("desk")
+        elif btn == "open_card":
+            self.state.set_mode("flashcard")
+        elif btn == "next":
+            self.state.next_flashcard()
+        elif btn == "master":
+            self.state.master_current_flashcard()
+        elif btn == "audio":
+            self.state.set_mood(
+                "hug",
+                "M2: Audio chat soon",
+                duration_s=2.5,
+                revert_mood="happy",
+                revert_phrase="Tap for a quick flashcard",
+            )
+        elif btn == "omni":
+            self.state.set_mood(
+                "blush",
+                "M2: Show & Tell soon",
+                duration_s=2.5,
+                revert_mood="happy",
+                revert_phrase="Tap for a quick flashcard",
+            )
+        return False
+
+    def _advance_sprite(self, mood: str, now: float):
+        seq = self.frames.get_frames(mood)
+        if mood != self._cur_mood:
+            self._cur_mood = mood
+            self._frame_idx = 0
+            _, dur_ms = seq[0]
+            self._frame_next_at = now + dur_ms / 1000.0
+        elif now >= self._frame_next_at:
+            self._frame_idx = (self._frame_idx + 1) % len(seq)
+            _, dur_ms = seq[self._frame_idx]
+            self._frame_next_at = now + dur_ms / 1000.0
+        if self._frame_idx >= len(seq):
+            self._frame_idx = 0
+        return seq[self._frame_idx][0]
+
+    def _draw_button(self, rect: tuple[int, int, int, int], label: str, fill, fg, border=None, scale: float = 0.72) -> None:
+        _draw_box(self.canvas, rect, fill, border=border, border_w=2)
+        x, y, w, h = rect
+        _, th = _text_size(self.image, label, scale)
+        ty = y + (h - th) // 2 - 2
+        _draw_centered_text(self.canvas, self.image, x + w // 2, ty, label, fg, scale)
+
+    def _render_desk(self, snap: dict[str, Any], now: float) -> None:
+        c = self.c
+        canvas = self.canvas
+        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
+
+        # Top bar
+        canvas.draw_circle(24, 23, 7, c["flame"], thickness=-1)
+        mood = snap["mood"]
+        streak = snap["streak_days"]
+        pending = snap["pending_count"]
+        header_left = f"Moku · {mood}   连胜 {streak}天"
+        canvas.draw_string(38, 12, header_left, c["ink"], scale=0.62, wrap=False)
+
+        pending_label = f"待复习 {pending}"
+        pw, _ = _text_size(self.image, pending_label, 0.60)
+        canvas.draw_string(RECT_EXIT[0] - pw - 14, 13, pending_label, c["muted"], scale=0.60, wrap=False)
+
+        exit_fill = c["charcoal_press"] if self._pressed_btn == "exit" else c["surface"]
+        self._draw_button(RECT_EXIT, "退出", exit_fill, c["danger"], border=c["border"], scale=0.56)
+
+        # Sprite
+        sprite = self._advance_sprite(mood, now)
+        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+
+        # Phrase bubble
+        _draw_box(canvas, RECT_BUBBLE, c["surface"], border=c["border"], border_w=2)
+        phrase = snap["phrase"] or ""
+        bx, by, bw, bh = RECT_BUBBLE
+        max_tw = bw - 36
+        scale = 0.92
+        lines = _wrap_text(self.image, phrase, max_tw, scale, max_lines=1)
+        if _text_size(self.image, phrase, scale)[0] > max_tw:
+            scale = 0.76
+            lines = _wrap_text(self.image, phrase, max_tw, scale, max_lines=2)
+        line_h = int(28 * scale) + 4
+        total_h = len(lines) * line_h - 4
+        yy = by + (bh - total_h) // 2 - 2
+        for line in lines:
+            _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], scale)
+            yy += line_h
+
+        # Bottom action buttons
+        audio_fill = c["charcoal_press"] if self._pressed_btn == "audio" else c["charcoal"]
+        omni_fill = c["charcoal_press"] if self._pressed_btn == "omni" else c["charcoal"]
+        card_fill = c["flame_press"] if self._pressed_btn == "open_card" else c["flame"]
+
+        self._draw_button(RECT_BTN_AUDIO, "闲聊 Audio", audio_fill, c["white"], scale=0.72)
+        self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
+        self._draw_button(RECT_BTN_CARD, "复习闪卡", card_fill, c["white"], scale=0.74)
+
+    def _render_flashcard(self, snap: dict[str, Any]) -> None:
+        c = self.c
+        canvas = self.canvas
+        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
+
+        card = self.state.current_flashcard()
+        canvas.draw_circle(24, 23, 7, c["flame"], thickness=-1)
+        header = f"闪卡 {card['index']}/{card['total']}   已掌握 {card['mastered_count']}"
+        canvas.draw_string(38, 12, header, c["ink"], scale=0.62, wrap=False)
+
+        back_fill = c["surface_press"] if self._pressed_btn == "back" else c["surface"]
+        self._draw_button(RECT_BACK, "返回", back_fill, c["ink"], border=c["border"], scale=0.58)
+
+        # Card body
+        cx, cy, cw, ch = RECT_CARD_BOX
+        center_x = cx + cw // 2
+        _draw_box(canvas, RECT_CARD_BOX, c["card"], border=c["border"], border_w=2)
+
+        _draw_centered_text(canvas, self.image, center_x, cy + 20, "少说中式表达 (Chinglish)", c["muted"], 0.56)
+        ch_lines = _wrap_text(self.image, card["chinglish"], cw - 52, 0.80, max_lines=2)
+        yy = cy + 56
+        for line in ch_lines:
+            _draw_centered_text(canvas, self.image, center_x, yy, line, c["muted"], 0.80)
+            yy += 30
+
+        # Divider
+        div_y = cy + 128
+        canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
+
+        _draw_centered_text(canvas, self.image, center_x, div_y + 18, "地道说法 (Native)", c["flame"], 0.58)
+        native_text = card["native"]
+        n_scale = 1.08
+        if _text_size(self.image, native_text, n_scale)[0] > cw - 48:
+            n_scale = 0.94
+        n_lines = _wrap_text(self.image, native_text, cw - 48, n_scale, max_lines=2)
+        ny = div_y + 58 if len(n_lines) == 1 else div_y + 46
+        for line in n_lines:
+            _draw_centered_text(canvas, self.image, center_x, ny, line, c["ink"], n_scale)
+            ny += int(30 * n_scale) + 8
+
+        tip_lines = _wrap_text(self.image, card["tip"], cw - 60, 0.66, max_lines=2)
+        ty = cy + ch - 26 - len(tip_lines) * 24
+        for line in tip_lines:
+            _draw_centered_text(canvas, self.image, center_x, ty, line, c["muted"], 0.66)
+            ty += 24
+
+        # Bottom buttons
+        master_fill = c["sage_press"] if self._pressed_btn == "master" else c["sage"]
+        next_fill = c["surface_press"] if self._pressed_btn == "next" else c["surface"]
+        self._draw_button(RECT_BTN_MASTER, "记住了", master_fill, c["white"], scale=0.80)
+        self._draw_button(RECT_BTN_NEXT, "下一张", next_fill, c["ink"], border=c["border"], scale=0.80)
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, self._request_stop)
+        signal.signal(signal.SIGINT, self._request_stop)
+        write_busy()
+        self.bridge.start()
+        print(f"[moku] bridge listening on http://{self.bridge.address[0]}:{self.bridge.address[1]}", flush=True)
+
+        target_dt = 0.068  # ~14.7 FPS ceiling
+        fps_win_start = time.monotonic()
+        fps_win_frames = 0
+
+        try:
+            while not self._stop_requested and not self.app.need_exit():
+                t0 = time.monotonic()
+                self.state.tick(t0)
+
+                x, y, pressed = self.ts.read()
+                snap_mode = self.state.snapshot()["mode"]
+                if pressed:
+                    if not self._was_pressed:
+                        self._was_pressed = True
+                        self._pressed_btn = self._hit_button(x, y, snap_mode)
+                    self._press_pos = (x, y)
+                elif self._was_pressed:
+                    self._was_pressed = False
+                    btn = self._pressed_btn
+                    self._pressed_btn = None
+                    if btn is not None and self._handle_button_release(btn):
+                        break
+
+                snap = self.state.snapshot()
+                if snap["mode"] == "flashcard":
+                    self._render_flashcard(snap)
+                else:
+                    self._render_desk(snap, t0)
+
+                self.disp.show(self.canvas, self.image.Fit.FIT_CONTAIN)
+
+                fps_win_frames += 1
+                now = time.monotonic()
+                elapsed_win = now - fps_win_start
+                if elapsed_win >= 1.0:
+                    self.state.record_frame_fps(fps_win_frames / elapsed_win)
+                    fps_win_start = now
+                    fps_win_frames = 0
+
+                sleep_s = target_dt - (now - t0)
+                if sleep_s > 0.002:
+                    time.sleep(sleep_s)
+            return 0
+        except Exception:
+            traceback.print_exc()
+            return 1
+        finally:
+            self.bridge.stop()
+            clear_busy()
+            print("[moku] exited cleanly", flush=True)
+
+
+def run_selfcheck() -> int:
+    """Headless self-check: validates frames, font, and HTTP bridge without touching Display/VO."""
+    ok = True
+    print("=== MOKU ENGLISH M1 SELFCHECK ===")
+
+    # 1. Check manifest & frames
+    if not MANIFEST_PATH.exists():
+        print(f"[FAIL] missing manifest: {MANIFEST_PATH}")
+        return 1
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    moods = manifest.get("moods", {})
+    missing_moods = [m for m in VALID_MOODS if m not in moods]
+    missing_files = 0
+    total_files = 0
+    for mood in VALID_MOODS:
+        for entry in moods.get(mood, {}).get("frames", []):
+            total_files += 1
+            if not (FRAMES_DIR / entry["file"]).exists():
+                missing_files += 1
+    if missing_moods or missing_files or total_files == 0:
+        print(f"[FAIL] frames missing_moods={missing_moods} missing_files={missing_files} total={total_files}")
+        ok = False
+    else:
+        print(f"[PASS] frames: {len(VALID_MOODS)} moods, {total_files} PNG files verified")
+
+    # 2. Check font
+    font_ok = Path(FONT_PATH).exists()
+    print(f"[{'PASS' if font_ok else 'WARN'}] font ({FONT_PATH}): {font_ok}")
+
+    # 3. Check ephemeral bridge round-trip
+    state = MokuState()
+    bridge = MokuBridgeServer(state, host="127.0.0.1", port=0, quiet=True)
+    bridge.start()
+    try:
+        base = f"http://{bridge.address[0]}:{bridge.address[1]}"
+        with urllib.request.urlopen(f"{base}/health", timeout=3) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health.get("ok") is True
+
+        req = urllib.request.Request(
+            f"{base}/tools/set_moku_mood",
+            data=json.dumps({"mood": "cheer", "phrase": "Selfcheck OK!"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        assert res.get("ok") is True and res.get("mood") == "cheer"
+        print(f"[PASS] bridge round-trip: {res}")
+    except Exception as exc:
+        print(f"[FAIL] bridge round-trip: {exc}")
+        ok = False
+    finally:
+        bridge.stop()
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if "--selfcheck" in sys.argv:
+        sys.exit(run_selfcheck())
+    sys.exit(MokuDeviceApp().run())

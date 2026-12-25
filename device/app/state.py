@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Thread-safe runtime state for Moku English device app and local bridge."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+VALID_MOODS = (
+    "angry",
+    "blush",
+    "cheer",
+    "cry",
+    "happy",
+    "hug",
+    "melt",
+    "ok",
+    "sleepy",
+    "sorry",
+    "thanks",
+)
+
+VALID_MODES = ("desk", "flashcard", "session")
+
+DEFAULT_MOOD_PHRASES = {
+    "angry": "No Chinese! Try EN",
+    "blush": "Aww, thanks!",
+    "cheer": "Nailed it! +1 Flame",
+    "cry": "Oops, try again?",
+    "happy": "Nice! Tell me more",
+    "hug": "Hey! Ready to chat?",
+    "melt": "Feed me English!",
+    "ok": "Got it! Well said",
+    "sleepy": "Waking up...",
+    "sorry": 'Try: "I\'m swamped"',
+    "thanks": "Great talk today!",
+}
+
+DEFAULT_TOPIC = "What made you smile or annoyed today at your desk?"
+
+DEFAULT_FLASHCARDS = (
+    {
+        "id": "card_01",
+        "chinglish": "I am very busy today.",
+        "native": "I'm swamped today.",
+        "tip": "形容忙到喘不过气，比 very busy 更地道",
+    },
+    {
+        "id": "card_02",
+        "chinglish": "I will return your message later.",
+        "native": "I'll get back to you soon.",
+        "tip": "职场回消息高频句，自然又礼貌",
+    },
+    {
+        "id": "card_03",
+        "chinglish": "Open the light, please.",
+        "native": "Turn on the light.",
+        "tip": "电器开关用 turn on/off，不用 open/close",
+    },
+    {
+        "id": "card_04",
+        "chinglish": "My English is very poor.",
+        "native": "My English is a bit rusty.",
+        "tip": "表示生疏了用 rusty，听起来更轻松",
+    },
+    {
+        "id": "card_05",
+        "chinglish": "Let's discuss about this.",
+        "native": "Let's talk this through.",
+        "tip": "discuss 不加 about；talk through 更有沟通感",
+    },
+    {
+        "id": "card_06",
+        "chinglish": "I very like this idea.",
+        "native": "I'm really into this idea.",
+        "tip": "英文里 very 不能直接修饰动词 like",
+    },
+    {
+        "id": "card_07",
+        "chinglish": "Can you repeat it again?",
+        "native": "Could you say that again?",
+        "tip": "repeat 本身就含 again，日常口语更爱用 say that again",
+    },
+    {
+        "id": "card_08",
+        "chinglish": "I go to bed very late yesterday.",
+        "native": "I stayed up late last night.",
+        "tip": "熬夜用 stay up late，且昨晚用 last night",
+    },
+)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize_phrase(text: str | None, max_len: int = 64) -> str:
+    if text is None:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", str(text)).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(0, max_len - 3)].rstrip() + "..."
+
+
+def normalize_mood(mood: str) -> str:
+    key = str(mood or "").strip().lower()
+    if key == "idle":
+        key = "ok"
+    if key not in VALID_MOODS:
+        raise ValueError(f"Unsupported mood: {mood!r}")
+    return key
+
+
+class MokuState:
+    """Shared state accessed concurrently by the MaixPy render loop and HTTP bridge."""
+
+    def __init__(self, data_dir: Path | None = None, initial_mood: str = "happy", initial_phrase: str | None = None) -> None:
+        default_dir = os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_english")
+        self.data_dir = Path(data_dir) if data_dir is not None else Path(default_dir)
+        self.state_file = self.data_dir / "state.json"
+        self.tips_file = self.data_dir / "tips.jsonl"
+        self.sessions_file = self.data_dir / "sessions.jsonl"
+
+        self._lock = threading.RLock()
+        self.started_at = time.monotonic()
+
+        self._mood = normalize_mood(initial_mood)
+        self._phrase = (
+            normalize_phrase(initial_phrase)
+            if initial_phrase is not None
+            else "Tap for a quick flashcard"
+        )
+        self._mode = "desk"
+        self._mood_revert_at: float | None = None
+        self._revert_mood: str | None = None
+        self._revert_phrase: str | None = None
+        self._mood_updated_at = time.time()
+
+        self._streak_days = 0
+        self._last_practice_date = ""
+        self._custom_cards: list[dict[str, Any]] = []
+        self._mastered_ids: set[str] = set()
+        self._card_index = 0
+        self._tips_count = 0
+        self._sessions_count = 0
+        self._fps = 0.0
+        self._topic = DEFAULT_TOPIC
+
+        self._load_persisted()
+
+    def _build_cards_locked(self) -> list[dict[str, Any]]:
+        cards: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in list(self._custom_cards) + list(DEFAULT_FLASHCARDS):
+            cid = str(raw.get("id") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            cards.append(
+                {
+                    "id": cid,
+                    "chinglish": str(raw.get("chinglish") or ""),
+                    "native": str(raw.get("native") or ""),
+                    "tip": str(raw.get("tip") or ""),
+                    "mastered": cid in self._mastered_ids,
+                }
+            )
+        return cards
+
+    def _load_persisted(self) -> None:
+        try:
+            if not self.state_file.exists():
+                return
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        self._streak_days = max(0, int(raw.get("streak_days") or 0))
+        self._last_practice_date = str(raw.get("last_practice_date") or "")
+        mastered = raw.get("mastered_ids")
+        if isinstance(mastered, list):
+            self._mastered_ids = {str(x) for x in mastered if x}
+        custom = raw.get("custom_cards")
+        if isinstance(custom, list):
+            self._custom_cards = [c for c in custom if isinstance(c, dict) and c.get("id") and c.get("native")]
+        self._tips_count = max(0, int(raw.get("tips_count") or len(self._custom_cards)))
+        self._sessions_count = max(0, int(raw.get("sessions_count") or 0))
+        topic = raw.get("topic")
+        if isinstance(topic, str) and topic.strip():
+            self._topic = normalize_phrase(topic, max_len=120)
+
+    def _save_persisted_locked(self) -> None:
+        payload = {
+            "streak_days": self._streak_days,
+            "last_practice_date": self._last_practice_date,
+            "mastered_ids": sorted(self._mastered_ids),
+            "custom_cards": self._custom_cards[:50],
+            "tips_count": self._tips_count,
+            "sessions_count": self._sessions_count,
+            "topic": self._topic,
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        }
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.state_file)
+        except OSError:
+            pass
+
+    def _append_jsonl_locked(self, path: Path, entry: dict[str, Any]) -> None:
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def set_mood(
+        self,
+        mood: str,
+        phrase: str | None = None,
+        duration_s: float | None = None,
+        revert_mood: str | None = None,
+        revert_phrase: str | None = None,
+    ) -> dict[str, Any]:
+        target_mood = normalize_mood(mood)
+        target_phrase = (
+            DEFAULT_MOOD_PHRASES[target_mood]
+            if phrase is None
+            else normalize_phrase(phrase, max_len=64)
+        )
+        with self._lock:
+            prev_mood = self._mood
+            prev_phrase = self._phrase
+            self._mood = target_mood
+            self._phrase = target_phrase
+            self._mood_updated_at = time.time()
+            if duration_s is not None and duration_s > 0:
+                self._mood_revert_at = time.monotonic() + float(duration_s)
+                self._revert_mood = normalize_mood(revert_mood) if revert_mood is not None else prev_mood
+                self._revert_phrase = (
+                    normalize_phrase(revert_phrase, max_len=64) if revert_phrase is not None else prev_phrase
+                )
+            else:
+                self._mood_revert_at = None
+                self._revert_mood = None
+                self._revert_phrase = None
+            return {"ok": True, "mood": self._mood, "phrase": self._phrase}
+
+    def tick(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            if self._mood_revert_at is not None and current >= self._mood_revert_at:
+                self._mood = self._revert_mood or "ok"
+                self._phrase = (
+                    self._revert_phrase
+                    if self._revert_phrase is not None
+                    else DEFAULT_MOOD_PHRASES[self._mood]
+                )
+                self._mood_revert_at = None
+                self._revert_mood = None
+                self._revert_phrase = None
+                self._mood_updated_at = time.time()
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        key = str(mode or "").strip().lower()
+        if key not in VALID_MODES:
+            raise ValueError(f"Unsupported mode: {mode!r}")
+        with self._lock:
+            self._mode = key
+            return {"ok": True, "mode": self._mode}
+
+    def cycle_mood(self) -> dict[str, Any]:
+        with self._lock:
+            idx = VALID_MOODS.index(self._mood) if self._mood in VALID_MOODS else 0
+            nxt = VALID_MOODS[(idx + 1) % len(VALID_MOODS)]
+        return self.set_mood(nxt)
+
+    def current_flashcard(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            if not cards:
+                return {"id": "", "chinglish": "", "native": "", "tip": "", "mastered": False, "index": 0, "total": 0}
+            idx = self._card_index % len(cards)
+            self._card_index = idx
+            card = dict(cards[idx])
+            card["index"] = idx + 1
+            card["total"] = len(cards)
+            card["mastered_count"] = sum(1 for c in cards if c["mastered"])
+            card["pending_count"] = sum(1 for c in cards if not c["mastered"])
+            return card
+
+    def next_flashcard(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            if cards:
+                self._card_index = (self._card_index + 1) % len(cards)
+            return self.current_flashcard()
+
+    def master_current_flashcard(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            mastered_id = ""
+            if cards:
+                idx = self._card_index % len(cards)
+                mastered_id = cards[idx]["id"]
+                self._mastered_ids.add(mastered_id)
+                self._card_index = (idx + 1) % len(cards)
+            self._mode = "desk"
+            self._save_persisted_locked()
+            revert_mood = "happy"
+            revert_phrase = "Tap for a quick flashcard"
+            self._mood = "cheer"
+            self._phrase = "Nailed it! +1"
+            self._mood_updated_at = time.time()
+            self._mood_revert_at = time.monotonic() + 2.5
+            self._revert_mood = revert_mood
+            self._revert_phrase = revert_phrase
+            return {
+                "ok": True,
+                "mastered_id": mastered_id,
+                "mastered_count": sum(1 for c in self._build_cards_locked() if c["mastered"]),
+                "mood": self._mood,
+                "phrase": self._phrase,
+                "mode": self._mode,
+            }
+
+    def get_today_mission(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            unmastered = [c for c in cards if not c["mastered"]]
+            review = [
+                {
+                    "user_said": c["chinglish"],
+                    "native_way": c["native"],
+                }
+                for c in unmastered[:2]
+            ]
+            return {
+                "ok": True,
+                "topic": self._topic,
+                "streak_days": self._streak_days,
+                "pending_cards": len(unmastered),
+                "review_cards": review,
+            }
+
+    def log_english_tip(self, user_said: str, native_way: str, reason: str = "") -> dict[str, Any]:
+        said = normalize_phrase(user_said, max_len=100)
+        native = normalize_phrase(native_way, max_len=100)
+        why = normalize_phrase(reason, max_len=80)
+        if not said or not native:
+            raise ValueError("user_said and native_way are required")
+
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        with self._lock:
+            self._tips_count += 1
+            tip_id = f"tip_{int(time.time() * 1000)}_{self._tips_count}"
+            card = {
+                "id": tip_id,
+                "chinglish": said,
+                "native": native,
+                "tip": why or "来自实时对话纠错",
+            }
+            self._custom_cards.insert(0, card)
+            self._card_index = 0
+            self._append_jsonl_locked(
+                self.tips_file,
+                {
+                    "id": tip_id,
+                    "user_said": said,
+                    "native_way": native,
+                    "reason": why,
+                    "ts": now_iso,
+                },
+            )
+            self._save_persisted_locked()
+            short_native = native if len(native) <= 24 else native[:21].rstrip() + "..."
+            bubble = normalize_phrase(f'Try: "{short_native}"', max_len=64)
+            self._mood = "sorry"
+            self._phrase = bubble
+            self._mood_revert_at = None
+            self._revert_mood = None
+            self._revert_phrase = None
+            self._mood_updated_at = time.time()
+            return {
+                "ok": True,
+                "tip_id": tip_id,
+                "saved": True,
+                "mood": self._mood,
+                "phrase": self._phrase,
+            }
+
+    def finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any]:
+        clean_summary = normalize_phrase(summary, max_len=160)
+        if not clean_summary:
+            raise ValueError("summary is required")
+        clean_mode = str(mode or "audio").strip().lower()
+        if clean_mode not in ("audio", "omni"):
+            clean_mode = "audio"
+
+        today_str = dt.date.today().isoformat()
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        with self._lock:
+            if self._last_practice_date != today_str:
+                self._streak_days += 1
+                self._last_practice_date = today_str
+            self._sessions_count += 1
+            entry = {
+                "session_no": self._sessions_count,
+                "mode": clean_mode,
+                "summary": clean_summary,
+                "streak_days": self._streak_days,
+                "ts": now_iso,
+            }
+            self._append_jsonl_locked(self.sessions_file, entry)
+            self._save_persisted_locked()
+            self._mood = "thanks"
+            self._phrase = DEFAULT_MOOD_PHRASES["thanks"]
+            self._mood_revert_at = None
+            self._revert_mood = None
+            self._revert_phrase = None
+            self._mood_updated_at = time.time()
+            return {
+                "ok": True,
+                "streak_days": self._streak_days,
+                "sessions_count": self._sessions_count,
+                "mode": clean_mode,
+                "mood": self._mood,
+                "phrase": self._phrase,
+            }
+
+    def record_frame_fps(self, fps: float) -> None:
+        with self._lock:
+            self._fps = round(max(0.0, float(fps)), 2)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            idx = self._card_index % len(cards) if cards else 0
+            current = dict(cards[idx]) if cards else None
+            mastered_count = sum(1 for c in cards if c["mastered"])
+            pending_count = len(cards) - mastered_count
+            return {
+                "ok": True,
+                "mood": self._mood,
+                "phrase": self._phrase,
+                "mode": self._mode,
+                "mood_updated_at": round(self._mood_updated_at, 3),
+                "fps": self._fps,
+                "uptime_s": round(time.monotonic() - self.started_at, 1),
+                "streak_days": self._streak_days,
+                "last_practice_date": self._last_practice_date,
+                "tips_count": self._tips_count,
+                "sessions_count": self._sessions_count,
+                "card_index": idx + 1 if cards else 0,
+                "cards_total": len(cards),
+                "mastered_count": mastered_count,
+                "pending_count": pending_count,
+                "current_card": current,
+                "topic": self._topic,
+            }

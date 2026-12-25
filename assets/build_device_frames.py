@@ -19,6 +19,7 @@ from PIL import Image, ImageSequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SRC = REPO_ROOT / "assets" / "moku"
 DEFAULT_OUT = REPO_ROOT / "device" / "app" / "frames"
+DEFAULT_ICON = REPO_ROOT / "device" / "app" / "icon.png"
 
 
 def parse_hex_color(value: str) -> tuple[int, int, int]:
@@ -70,6 +71,22 @@ def convert_gif(
     return {"mood": mood, "size": size, "count": len(frames_meta), "frames": frames_meta}
 
 
+def export_icon(
+    gif_path: Path,
+    icon_path: Path,
+    size: int,
+    bg_rgb: tuple[int, int, int],
+) -> None:
+    icon_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(gif_path) as im:
+        frame0 = next(ImageSequence.Iterator(im)).convert("RGBA")
+        if frame0.size != (size, size):
+            frame0 = frame0.resize((size, size), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (size, size), (*bg_rgb, 255))
+        composed = Image.alpha_composite(canvas, frame0).convert("RGB")
+        composed.save(icon_path, format="PNG", optimize=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export Moku GIFs to device PNG frame sequences.")
     parser.add_argument("--src", type=Path, default=DEFAULT_SRC, help="Source GIF directory")
@@ -77,6 +94,13 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=260, help="Square frame size in pixels (default: 260)")
     parser.add_argument("--bg", type=str, default="#FAF6EE", help="Background hex color (default: #FAF6EE)")
     parser.add_argument("--max-frames", type=int, default=0, help="Optional frame cap per mood (0 = keep all)")
+    parser.add_argument(
+        "--icon",
+        type=str,
+        default=str(DEFAULT_ICON),
+        help="Output launcher icon PNG path (empty string to skip)",
+    )
+    parser.add_argument("--icon-size", type=int, default=128, help="Launcher icon square size (default: 128)")
     args = parser.parse_args()
 
     bg_rgb = parse_hex_color(args.bg)
@@ -95,6 +119,15 @@ def main() -> None:
 
     manifest_path = args.out / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.icon:
+        icon_src = args.src / "moku_happy.gif"
+        if not icon_src.exists():
+            icon_src = gif_files[0]
+        icon_path = Path(args.icon)
+        export_icon(icon_src, icon_path, args.icon_size, bg_rgb)
+        print(f"[OK] icon     -> {icon_path} ({args.icon_size}x{args.icon_size}, from {icon_src.name})")
+
     print(f"\nDone: {len(gif_files)} moods, {total_frames} PNG frames -> {args.out}")
 
 
