@@ -1,0 +1,25 @@
+# Secrets & local config
+.env
+*.local.json
+o5_config.json
+
+# Runtime & generated data
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.wav
+*.pcm
+vault/
+data/
+device/app/frames/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
