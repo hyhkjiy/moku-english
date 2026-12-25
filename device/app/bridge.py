@@ -118,6 +118,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                         "fps": snap["fps"],
                         "renderer": snap.get("renderer", "frames"),
                         "voice_level": snap.get("voice_level", 0.0),
+                        "cam_preview_live": Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb")).is_file(),
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],
                         "mem_avail_mb": read_mem_avail_mb(),

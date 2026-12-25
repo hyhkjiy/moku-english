@@ -35,7 +35,7 @@
   },
   {
     "name": "get_today_mission",
-    "description": "Fetch today's English speaking topic, up to 2 review expressions, and the user's current streak days.",
+    "description": "Fetch a fresh rotating English speaking topic, opener vibe, backup alt_topics, review phrases, and streak. Call at session start AND again whenever the current topic naturally wraps up to smoothly pivot into a new topic.",
     "url": "http://127.0.0.1:18790/tools/get_today_mission",
     "parameters": {
       "type": "object",

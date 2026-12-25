@@ -59,8 +59,8 @@ echo "[2/4] Uploading app + 3D engine + harness suite to ${DEVICE}:${REMOTE_DIR}
 COPYFILE_DISABLE=1 tar -C "${APP_SRC}" -cf - app.yaml icon.png main.py state.py bridge.py server_client.py o5_runner.py moku3d_view.py moku3d/moku_rig.h moku3d/moku3d_engine.cpp frames \
   | ssh "${DEVICE}" "mkdir -p '${REMOTE_DIR}/harness' '${REMOTE_DIR}/moku3d' && rm -rf '${REMOTE_DIR}/frames' && tar --warning=no-unknown-keyword -C '${REMOTE_DIR}' -xf - && chmod +x '${REMOTE_DIR}/main.py'"
 
-COPYFILE_DISABLE=1 tar -C "${HARNESS_SRC}" -cf - task_prompt.txt tools.template.json apply_config.py \
-  | ssh "${DEVICE}" "tar --warning=no-unknown-keyword -C '${REMOTE_DIR}/harness' -xf - && chmod +x '${REMOTE_DIR}/harness/apply_config.py'"
+COPYFILE_DISABLE=1 tar -C "${HARNESS_SRC}" -cf - task_prompt.txt tools.template.json apply_config.py moku_camera_feeder.py \
+  | ssh "${DEVICE}" "tar --warning=no-unknown-keyword -C '${REMOTE_DIR}/harness' -xf - && chmod +x '${REMOTE_DIR}/harness/apply_config.py' '${REMOTE_DIR}/harness/moku_camera_feeder.py'"
 
 echo "[2.5/4] Compiling native libmoku3d.so on ${DEVICE} ..."
 ssh "${DEVICE}" "g++ -O3 -std=c++17 -shared -fPIC '${REMOTE_DIR}/moku3d/moku3d_engine.cpp' -o '${REMOTE_DIR}/moku3d/libmoku3d.so' -lm && ls -lh '${REMOTE_DIR}/moku3d/libmoku3d.so'"
@@ -87,7 +87,8 @@ print(f"[OK] wrote {cfg_path} (server_url={payload['server_url']})")
 PY
 python3 "${REMOTE_DIR}/harness/apply_config.py" \
   --out "${REMOTE_CFG_DIR}/o5_moku_config.json" \
-  --volume "${VOLUME}"
+  --volume "${VOLUME}" \
+  --camera-feeder "${REMOTE_DIR}/harness/moku_camera_feeder.py"
 python3 /maixapp/apps/gen_app_info.py /maixapp/apps
 EOF
 

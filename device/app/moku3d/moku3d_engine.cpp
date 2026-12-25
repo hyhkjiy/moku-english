@@ -36,6 +36,7 @@ float gEarLift = 0.0f;
 float gHandUp = 0.0f;
 float gHandRub = 0.0f;
 float gHandWork = 0.0f;
+float gHandHold = 0.0f;
 float gAngryMix = 0.0f;
 float gHopEnv = 0.0f;
 float gBlushMix = 0.0f;
@@ -94,7 +95,7 @@ extern "C" {
 
 struct Moku3DParams {
     int state;           // 0=Idle,1=Happy,2=Listening,3=Working,4=Angry,5=Dizzy,6=Sleepy,7=Sleeping,8=Waking
-    int mood_fx;         // 0=none, 1=confetti(cheer/thanks), 2=blush(blush/hug), 3=bow(thanks)
+    int mood_fx;         // 0=none, 1=confetti(cheer), 2=blush(blush/hug), 3=bow(thanks), 4=video_call(hold tablet)
     float time_s;        // monotonic seconds
     float state_age_s;   // seconds in current state
     float dt_s;          // clamped 0.001..0.06
@@ -113,6 +114,7 @@ void moku3d_reset() {
     gHandUp = 0.0f;
     gHandRub = 0.0f;
     gHandWork = 0.0f;
+    gHandHold = 0.0f;
     gAngryMix = 0.0f;
     gHopEnv = 0.0f;
     gBlushMix = 0.0f;
@@ -172,6 +174,7 @@ void moku3d_render_rgb888(uint8_t* out_rgb, int width, int height, const Moku3DP
     gHandUp      = smooth_step(gHandUp,      ((wantHappy && moodFx != 2) || wantWake) ? 1.0f : (moodFx == 2 ? 0.36f : 0.0f), 10.0f, dt);
     gHandRub     = smooth_step(gHandRub,     wantSleepy ? 1.0f : 0.0f, 9.5f, dt);
     gHandWork    = smooth_step(gHandWork,    wantWork ? 1.0f : 0.0f, 10.0f, dt);
+    gHandHold    = smooth_step(gHandHold,    (moodFx == 4 && !asleep) ? 1.0f : 0.0f, 9.5f, dt);
     gAngryMix    = smooth_step(gAngryMix,    wantAngry ? 1.0f : 0.0f, 7.5f, dt);
     gHopEnv      = smooth_step(gHopEnv,      (wantHappy && moodFx != 3) ? 1.0f : 0.0f, 8.0f, dt);
     gBlushMix    = smooth_step(gBlushMix,    (moodFx == 2 && !asleep) ? 1.0f : 0.0f, 7.5f, dt);
@@ -336,6 +339,12 @@ void moku3d_render_rgb888(uint8_t* out_rgb, int width, int height, const Moku3DP
             }
             if (gHandRub > 0.02f && part == Part::HandL) {
                 z += (6.4f + 0.8f * std::sin(t * 7.0f)) * gHandRub;
+            }
+            if (gHandHold > 0.02f && part == Part::HandR) {
+                // Reach outward to hold the video-call tablet on Moku's right
+                x += 3.4f * gHandHold;
+                y += 4.2f * gHandHold;
+                z += (4.4f + 0.5f * std::sin(t * 3.0f)) * gHandHold;
             }
             if (gAngryMix > 0.02f) {
                 // Grumpy stomping fists

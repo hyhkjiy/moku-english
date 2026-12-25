@@ -28,10 +28,14 @@ FX_NONE = 0
 FX_CONFETTI = 1
 FX_BLUSH = 2
 FX_BOW = 3
+FX_VIDEO_CALL = 4
 
 # Default front-facing angle matching StickS3Moku3D
 FRONT_YAW = 0.21
 FRONT_PITCH = 0.28
+# Sideways angle facing right toward the held tablet during Omni video calls
+OMNI_YAW = -0.52
+OMNI_PITCH = 0.24
 
 # Mood mapping: app mood -> (3d_state, mood_fx, is_one_shot, duration_s)
 MOOD_TO_3D: dict[str, tuple[int, int, bool, float]] = {
@@ -271,6 +275,8 @@ class Moku3DController:
                 if mood == "happy":
                     return (ST_WAKING, FX_NONE)
                 return (ST_SLEEPY, FX_NONE)
+            if str(snap.get("session_mode") or "") == "omni":
+                return (ST_LISTENING, FX_VIDEO_CALL)
             return (ST_LISTENING, FX_NONE)
 
         # Desk mode: check persistent mood first
@@ -306,12 +312,18 @@ class Moku3DController:
         self._shear_vel += (-self.shear * 110.0 - self._shear_vel * 11.0) * dt
         self.shear = max(-6.5, min(6.5, self.shear + self._shear_vel * dt))
 
-        # Smooth return to front view after drag release + organic idle look-around
+        # Smooth return to front (or sideways Omni tablet) view + organic idle look-around
+        is_omni_session = (str(snap.get("mode") or "") == "session" and str(snap.get("session_mode") or "") == "omni")
+        rest_yaw = OMNI_YAW if is_omni_session else FRONT_YAW
+        rest_pitch = OMNI_PITCH if is_omni_session else FRONT_PITCH
         if not self._dragging:
+            self._target_yaw = rest_yaw
+            self._target_pitch = rest_pitch
             wander_yaw = 0.0
             wander_pitch = 0.0
             if st in (ST_IDLE, ST_LISTENING):
-                wander_yaw = 0.20 * math.sin(t * 0.65) + 0.08 * math.sin(t * 1.43)
+                amp = 0.10 if is_omni_session else 0.20
+                wander_yaw = amp * math.sin(t * 0.65) + 0.05 * math.sin(t * 1.43)
                 wander_pitch = 0.04 * math.sin(t * 0.92)
             elif st == ST_WORKING:
                 wander_yaw = 0.08 * math.sin(t * 1.1)

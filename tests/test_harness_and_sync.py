@@ -64,6 +64,7 @@ class TestApplyConfig(unittest.TestCase):
             volume=0,
             mode="audio",
             bridge_url="http://127.0.0.1:18790",
+            camera_feeder_path="/maixapp/apps/moku_english/harness/moku_camera_feeder.py",
         )
         # Base dict untouched
         self.assertEqual(base["foreground"]["apiKey"], "")
@@ -73,6 +74,10 @@ class TestApplyConfig(unittest.TestCase):
         self.assertEqual(merged["foreground"]["endpoint"], "wss://custom.example")
         self.assertTrue(merged["foreground"]["autoStartSession"])
         self.assertEqual(merged["audio"]["outputVolume"], 0)
+        self.assertEqual(
+            merged["device"]["cameraFeederPath"],
+            "/maixapp/apps/moku_english/harness/moku_camera_feeder.py",
+        )
         self.assertTrue(merged["audio"]["echoCancel"])
         self.assertTrue(merged["audio"]["residualEchoGuard"])
         self.assertEqual(merged["audio"]["micDuckWhilePlaying"], 0.35)

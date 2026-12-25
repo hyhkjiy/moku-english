@@ -19,10 +19,12 @@ from moku3d_view import (
     FX_BOW,
     FX_CONFETTI,
     FX_NONE,
+    FX_VIDEO_CALL,
     IDLE_TO_SLEEPY_S,
     Moku3DController,
     Moku3DParams,
     Moku3DRenderer,
+    OMNI_YAW,
     SLEEPY_TO_SLEEPING_S,
     ST_ANGRY,
     ST_HAPPY,
@@ -154,6 +156,26 @@ class TestMoku3DEngine(unittest.TestCase):
         self.assertEqual(len(f1), 300 * 208 * 3)
         self.assertNotEqual(f1, f6)
         self.assertNotEqual(f6, f25)
+
+    def test_omni_video_call_sideways_pose(self) -> None:
+        ctrl = Moku3DController(300, 260, lib_path=self.lib_path)
+        t0 = 200.0
+        ctrl._last_render_at = t0
+        omni_snap = {
+            "mood": "hug",
+            "mode": "session",
+            "session_mode": "omni",
+            "session_phase": "active",
+            "mood_updated_at": 1.0,
+        }
+        p_omni = ctrl.build_params(omni_snap, now=t0 + 0.04, voice_level=0.4)
+        self.assertEqual(p_omni.mood_fx, FX_VIDEO_CALL)
+        for k in range(15):
+            p_omni = ctrl.build_params(omni_snap, now=t0 + 0.08 + k * 0.04, voice_level=0.4)
+        self.assertLess(p_omni.yaw, -0.1)
+        self.assertLess(OMNI_YAW, 0.0)
+        buf = self.renderer.render_bytes(p_omni, width=260, height=208)
+        self.assertEqual(len(buf), 260 * 208 * 3)
 
 
 if __name__ == "__main__":

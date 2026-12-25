@@ -571,6 +571,7 @@ class MokuState:
                     "ok": True,
                     "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=140),
                     "opener_vibe": str(remote.get("opener_vibe") or OPENER_VIBES[0]),
+                    "alt_topics": [normalize_phrase(t, max_len=90) for t in list(remote.get("alt_topics") or [])[:2]],
                     "streak_days": int(remote.get("streak_days") or self._streak_days),
                     "pending_cards": int(remote.get("pending_cards") or 0),
                     "speaking_speed": self._speed,
@@ -579,6 +580,10 @@ class MokuState:
         with self._lock:
             topic = DEFAULT_TOPICS[self._offline_topic_idx % len(DEFAULT_TOPICS)]
             vibe = OPENER_VIBES[self._offline_topic_idx % len(OPENER_VIBES)]
+            alts = [
+                DEFAULT_TOPICS[(self._offline_topic_idx + k) % len(DEFAULT_TOPICS)]
+                for k in (1, 2)
+            ]
             self._offline_topic_idx += 1
             self._topic = topic
             cards = self._build_cards_locked()
@@ -594,6 +599,7 @@ class MokuState:
                 "ok": True,
                 "topic": topic,
                 "opener_vibe": vibe,
+                "alt_topics": [normalize_phrase(t, max_len=90) for t in alts],
                 "streak_days": self._streak_days,
                 "pending_cards": len(unmastered),
                 "speaking_speed": self._speed,

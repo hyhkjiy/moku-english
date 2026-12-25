@@ -24,6 +24,7 @@ READY_MARKERS = (
     "unit_001",
     "aec ready",
 )
+CAM_PREVIEW_PATH = Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb"))
 
 
 SPEED_DIRECTIVES = {
@@ -482,6 +483,11 @@ class O5Runner:
         cfg = Path(config_path) if config_path else self.default_config
         log = Path(log_path) if log_path else self.default_log
         stderr_log = log.with_name("o5_stderr.log")
+        for p in (CAM_PREVIEW_PATH, CAM_PREVIEW_PATH.with_name(CAM_PREVIEW_PATH.name + ".tmp")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         if config_path is None and self.follow_system_volume and cfg.is_file():
             live_vol = read_system_volume(self.system_configs_path, fallback=int(self.state.snapshot().get("volume", 65)))
@@ -595,6 +601,21 @@ class O5Runner:
         self._close_stderr()
         self._restore_alsa_baseline()
         self.state.set_voice_level(0.0)
+        for p in (CAM_PREVIEW_PATH, CAM_PREVIEW_PATH.with_name(CAM_PREVIEW_PATH.name + ".tmp")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if sys.platform == "linux":
+            try:
+                subprocess.run(
+                    ["pkill", "-TERM", "-f", "[m]oku_camera_feeder.py"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1,
+                )
+            except Exception:
+                pass
         if was_running or self.state.snapshot().get("mode") == "session":
             self.state.exit_session()
         return {"ok": True, "stopped": was_running}

@@ -42,6 +42,15 @@ SESSION_STAGE_Y = 44
 RECT_SESSION_STAGE = (120, 44, 400, 208)
 RECT_SESSION_BUBBLE = (20, 256, 600, 132)
 
+# Omni video-call layout: sideways 3D Moku on left holding a sleek tablet with live camera feed
+OMNI_STAGE_W, OMNI_STAGE_H = 240, 208
+OMNI_STAGE_X, OMNI_STAGE_Y = 72, 44
+RECT_OMNI_STAGE = (56, 44, 240, 208)
+RECT_TABLET = (304, 56, 232, 182)
+CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H = 320, 72, 200, 150
+CAM_PREVIEW_PATH = Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb"))
+CAM_PREVIEW_BYTES = CAM_VIEW_W * CAM_VIEW_H * 3
+
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 BUSY_FILE = Path("/maixapp/modelbest/run/busy")
 FRAMES_DIR = SCRIPT_DIR / "frames"
@@ -381,6 +390,8 @@ class MokuDeviceApp:
         self._subtitle_page = 0
         self._subtitle_page_at = 0.0
         self._subtitle_pages = 1
+        self._cam_preview_img = None
+        self._cam_preview_mtime_ns = 0
 
         self._cur_mood = ""
         self._frame_idx = 0
@@ -649,43 +660,118 @@ class MokuDeviceApp:
         self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_CARD, f"闪卡 ({pending})", card_fill, c["white"], scale=0.72)
 
+    def _load_cam_preview(self):
+        try:
+            if not CAM_PREVIEW_PATH.is_file():
+                self._cam_preview_img = None
+                self._cam_preview_mtime_ns = 0
+                return None
+            st = CAM_PREVIEW_PATH.stat()
+            if st.st_size != CAM_PREVIEW_BYTES or (time.time() - st.st_mtime) > 3.0:
+                return self._cam_preview_img if (time.time() - st.st_mtime) <= 3.0 else None
+            if st.st_mtime_ns != self._cam_preview_mtime_ns or self._cam_preview_img is None:
+                raw = CAM_PREVIEW_PATH.read_bytes()
+                if len(raw) == CAM_PREVIEW_BYTES:
+                    self._cam_preview_img = self.image.from_bytes(
+                        CAM_VIEW_W,
+                        CAM_VIEW_H,
+                        self.image.Format.FMT_RGB888,
+                        raw,
+                    )
+                    self._cam_preview_mtime_ns = st.st_mtime_ns
+            return self._cam_preview_img
+        except Exception:
+            return None
+
+    def _draw_omni_tablet(self, snap: dict[str, Any], now: float) -> None:
+        c = self.c
+        canvas = self.canvas
+        tx, ty, tw, th = RECT_TABLET
+        phase = snap.get("session_phase") or "connecting"
+        voice = float(snap.get("voice_level") or 0.0)
+
+        # Soft drop shadow on warm paper
+        canvas.draw_rect(tx + 6, ty + 6, tw, th, c["border"], thickness=-1)
+
+        # Outer tablet body with subtle active border pulse when speaking
+        frame_border = c["sage"] if (phase == "active" and voice > 0.45) else c["ink"]
+        _draw_box(canvas, RECT_TABLET, c["charcoal"], border=frame_border, border_w=3)
+        # Tiny front webcam lens dot on top bezel
+        canvas.draw_circle(tx + tw // 2, ty + 8, 3, c["muted"], thickness=-1)
+
+        # Inner live camera viewport
+        cam_img = self._load_cam_preview()
+        if cam_img is not None:
+            canvas.draw_image(CAM_VIEW_X, CAM_VIEW_Y, cam_img)
+            # Crisp LIVE badge in corner
+            canvas.draw_rect(CAM_VIEW_X + 6, CAM_VIEW_Y + 6, 54, 18, c["ink"], thickness=-1)
+            dot_col = c["danger"] if (int(now * 2.5) % 2 == 0) else c["flame"]
+            canvas.draw_circle(CAM_VIEW_X + 15, CAM_VIEW_Y + 15, 4, dot_col, thickness=-1)
+            canvas.draw_string(CAM_VIEW_X + 23, CAM_VIEW_Y + 7, "LIVE", c["white"], scale=0.44, wrap=False)
+        else:
+            slate = self.image.Color.from_rgb(36, 40, 48)
+            _draw_box(canvas, (CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H), slate, border=c["ink"], border_w=1)
+            ring_r = 14 + int(3 * (1 + (int(now * 4) % 2)))
+            canvas.draw_circle(CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 58, ring_r, c["flame"], thickness=2)
+            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 90, "镜头启动中...", c["white"], 0.56)
+            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 114, "Camera ready soon", c["muted"], 0.44)
+
     def _render_session(self, snap: dict[str, Any], now: float) -> None:
         c = self.c
         canvas = self.canvas
         canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
 
         smode = snap.get("session_mode") or "audio"
+        is_omni = (smode == "omni")
         phase = snap.get("session_phase") or "connecting"
         elapsed = _format_elapsed(snap.get("session_elapsed_s") or 0.0)
-        dot_color = c["sage"] if phase == "active" else c["flame"]
+        if is_omni and phase == "active":
+            dot_color = c["danger"] if (int(now * 2.5) % 2 == 0) else c["flame"]
+        else:
+            dot_color = c["sage"] if phase == "active" else c["flame"]
         canvas.draw_circle(24, 23, 7, dot_color, thickness=-1)
 
         if phase == "active":
-            mode_label = "Omni 看物中" if smode == "omni" else "Audio 对话中"
+            mode_label = "Omni 视频通话" if is_omni else "Audio 对话中"
         else:
-            mode_label = "Omni 连接中..." if smode == "omni" else "Audio 连接中..."
+            mode_label = "Omni 视频连接中..." if is_omni else "Audio 连接中..."
         canvas.draw_string(38, 12, f"{mode_label}  {elapsed}", c["ink"], scale=0.60, wrap=False)
 
         pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
         self._draw_button(RECT_CTRL_PILL_SESSION, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
 
-        # 3D Liquid Moku (compact stage to leave generous room for full-text subtitles)
-        self._draw_moku_stage(
-            snap,
-            now,
-            stage_x=SESSION_STAGE_X,
-            stage_y=SESSION_STAGE_Y,
-            stage_w=SESSION_STAGE_W,
-            stage_h=SESSION_STAGE_H,
-        )
+        if is_omni:
+            # Sideways 3D Moku on the left holding the live-camera tablet on the right
+            self._draw_moku_stage(
+                snap,
+                now,
+                stage_x=OMNI_STAGE_X,
+                stage_y=OMNI_STAGE_Y,
+                stage_w=OMNI_STAGE_W,
+                stage_h=OMNI_STAGE_H,
+            )
+            self._draw_omni_tablet(snap, now)
+        else:
+            # Centered 3D Liquid Moku for Audio mode
+            self._draw_moku_stage(
+                snap,
+                now,
+                stage_x=SESSION_STAGE_X,
+                stage_y=SESSION_STAGE_Y,
+                stage_w=SESSION_STAGE_W,
+                stage_h=SESSION_STAGE_H,
+            )
 
         # Full-text speech subtitle card (auto-scales & auto-pages; never truncates)
         subtitle = snap.get("spoken_text") or snap.get("phrase") or ""
         self._draw_session_subtitle(subtitle, now)
 
         # Bottom hint + prominent Stop button
-        hint = "拖转/戳戳 Moku · 说中文会生气" if phase == "active" else "正在连接 MiniCPM-o 5..."
-        canvas.draw_string(28, 420, hint, c["muted"], scale=0.60, wrap=False)
+        if phase == "active":
+            hint = "镜头已开启 · 举起物体给 Moku 看" if is_omni else "拖转/戳戳 Moku · 说中文会生气"
+        else:
+            hint = "正在连接 MiniCPM-o 5..."
+        canvas.draw_string(24, 420, hint, c["muted"], scale=0.56 if is_omni else 0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
         self._draw_button(RECT_BTN_STOP_SESSION, "结束对话", stop_fill, c["white"], scale=0.80)
@@ -859,7 +945,10 @@ class MokuDeviceApp:
                 mode_cur = snap_cur["mode"]
                 ctrl_open = bool(snap_cur.get("controls_open", False))
                 on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
-                stage_rect = RECT_SESSION_STAGE if mode_cur == "session" else RECT_STAGE
+                if mode_cur == "session":
+                    stage_rect = RECT_OMNI_STAGE if snap_cur.get("session_mode") == "omni" else RECT_SESSION_STAGE
+                else:
+                    stage_rect = RECT_STAGE
 
                 if pressed:
                     if not self._was_pressed:
