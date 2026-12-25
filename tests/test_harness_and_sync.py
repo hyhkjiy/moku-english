@@ -28,6 +28,7 @@ from apply_config import (
 )
 from o5_runner import (
     O5Runner,
+    apply_camera_mode_to_prompt,
     apply_card_practice_to_prompt,
     apply_speed_to_prompt as runner_cfg_speed,
     find_o5_harness_dir,
@@ -87,11 +88,15 @@ class TestApplyConfig(unittest.TestCase):
         self.assertTrue(merged["audio"]["echoTrace"])
         self.assertEqual(merged["log"]["level"], "debug")
         self.assertFalse(merged["video"]["enabled"])
-        self.assertEqual(len(merged["tools"]["custom"]["http"]), 6)
+        self.assertEqual(merged["video"]["width"], 320)
+        self.assertEqual(merged["video"]["height"], 240)
+        self.assertEqual(merged["video"]["jpegQuality"], 38)
+        self.assertEqual(len(merged["tools"]["custom"]["http"]), 7)
         self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
         tool_names = [t["name"] for t in merged["tools"]["custom"]["http"]]
         self.assertIn("save_vocab_card", tool_names)
         self.assertIn("get_recent_chats", tool_names)
+        self.assertIn("look_at_camera", tool_names)
 
 
 class TestDeviceServerSync(unittest.TestCase):
@@ -397,6 +402,100 @@ class TestO5Runner(unittest.TestCase):
                 runner.stop()
             finally:
                 srv.stop()
+
+    def test_omni_runs_audio_only_with_preview_only_camera_subprocess(self) -> None:
+        base = "You are Moku."
+        with_cam = apply_camera_mode_to_prompt(base, camera_enabled=True)
+        self.assertIn("[CAMERA_SNAPSHOT_MODE]", with_cam)
+        self.assertIn("look_at_camera", with_cam)
+        # Idempotent re-apply
+        with_cam2 = apply_camera_mode_to_prompt(with_cam, camera_enabled=True)
+        self.assertEqual(with_cam2.count("[CAMERA_SNAPSHOT_MODE]"), 1)
+        # Clean strip when disabled
+        stripped = apply_camera_mode_to_prompt(with_cam2, camera_enabled=False)
+        self.assertNotIn("[CAMERA_SNAPSHOT_MODE]", stripped)
+        self.assertEqual(stripped, base)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "o5.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "foreground": {"mode": "omni", "taskPrompt": base},
+                        "audio": {"outputVolume": 0},
+                        "video": {"enabled": True, "width": 512, "height": 384, "jpegQuality": 60},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            o5_args_file = root / "o5_args.json"
+            cam_args_file = root / "cam_args.json"
+            mock_o5 = root / "mock_o5_args.py"
+            mock_o5.write_text(
+                "import json, signal, sys, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(o5_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            mock_cam = root / "mock_cam_args.py"
+            mock_cam.write_text(
+                "import json, signal, sys, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(cam_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+
+            state = MokuState(data_dir=root / "state")
+            runner = O5Runner(
+                state=state,
+                default_config=cfg,
+                default_log=root / "o5.log",
+                command_override=[sys.executable, str(mock_o5)],
+                camera_preview_cmd_override=[sys.executable, str(mock_cam)],
+                follow_system_volume=False,
+            )
+            res = runner.start(mode="omni")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "omni")
+            self.assertEqual(res["o5_mode"], "audio")
+            self.assertTrue(res["cam_preview_running"])
+            self.assertTrue(runner.status()["cam_preview_running"])
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not (o5_args_file.exists() and cam_args_file.exists()):
+                time.sleep(0.05)
+
+            o5_args = json.loads(o5_args_file.read_text(encoding="utf-8"))
+            cam_args = json.loads(cam_args_file.read_text(encoding="utf-8"))
+            self.assertIn("--mode", o5_args)
+            self.assertEqual(o5_args[o5_args.index("--mode") + 1], "audio")
+            self.assertIn("--preview-only", cam_args)
+            self.assertEqual(cam_args[cam_args.index("--snap-width") + 1], "320")
+            self.assertEqual(cam_args[cam_args.index("--snap-height") + 1], "240")
+            self.assertEqual(cam_args[cam_args.index("--snap-quality") + 1], "38")
+
+            synced = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertFalse(synced["video"]["enabled"])
+            self.assertEqual(synced["foreground"]["mode"], "audio")
+            self.assertIn("[CAMERA_SNAPSHOT_MODE]", synced["foreground"]["taskPrompt"])
+
+            runner.stop()
+            self.assertFalse(runner.is_running())
+            self.assertFalse(runner.status()["cam_preview_running"])
+
+            # Starting plain audio mode must strip [CAMERA_SNAPSHOT_MODE] and NOT launch camera preview
+            res_audio = runner.start(mode="audio")
+            self.assertTrue(res_audio["ok"])
+            self.assertFalse(res_audio["cam_preview_running"])
+            self.assertFalse(runner.status()["cam_preview_running"])
+            synced_audio = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("[CAMERA_SNAPSHOT_MODE]", synced_audio["foreground"]["taskPrompt"])
+            runner.stop()
 
 
 if __name__ == "__main__":

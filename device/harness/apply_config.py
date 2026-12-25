@@ -162,6 +162,9 @@ def build_config(
     audio["micDuckWhilePlaying"] = max(0.0, min(1.0, float(mic_duck_while_playing)))
     audio["echoTrace"] = bool(echo_trace)
     video["enabled"] = fg["mode"] != "audio"
+    video["width"] = 320
+    video["height"] = 240
+    video["jpegQuality"] = 38
     if camera_feeder_path:
         cfg.setdefault("device", {})["cameraFeederPath"] = str(camera_feeder_path)
 

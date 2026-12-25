@@ -56,7 +56,7 @@ else
 fi
 
 echo "[2/4] Uploading app + 3D engine + harness suite to ${DEVICE}:${REMOTE_DIR} ..."
-COPYFILE_DISABLE=1 tar -C "${APP_SRC}" -cf - app.yaml icon.png main.py state.py bridge.py server_client.py o5_runner.py moku3d_view.py moku3d/moku_rig.h moku3d/moku3d_engine.cpp frames \
+COPYFILE_DISABLE=1 tar -C "${APP_SRC}" -cf - app.yaml icon.png main.py state.py bridge.py server_client.py o5_runner.py vision_snapshot.py moku3d_view.py moku3d/moku_rig.h moku3d/moku3d_engine.cpp frames \
   | ssh "${DEVICE}" "mkdir -p '${REMOTE_DIR}/harness' '${REMOTE_DIR}/moku3d' && rm -rf '${REMOTE_DIR}/frames' && tar --warning=no-unknown-keyword -C '${REMOTE_DIR}' -xf - && chmod +x '${REMOTE_DIR}/main.py'"
 
 COPYFILE_DISABLE=1 tar -C "${HARNESS_SRC}" -cf - task_prompt.txt tools.template.json apply_config.py moku_camera_feeder.py \

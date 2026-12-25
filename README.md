@@ -55,11 +55,17 @@ docker compose up -d --build
 - 在板端 `/root/.config/moku_english/` 独立写入 `device_config.json` 与 `o5_moku_config.json`（**不改动 `/maixapp/modelbest/`，也不覆盖 `/root/o5_config.json`**）。
 - 可通过 `--volume 0` 生成静音测试配置；默认音量 `14`。
 
-### 3. 本地测试
+### 3. 本地测试与 3D 状态 Web 预览调试
 
 ```bash
+# 运行单元测试
 python3 -m unittest discover -s tests -v
+
+# 启动本地 Moku 3D Studio（实时预览 18 种情绪 / 9×15 底层矩阵 / 拖拽撸头 / 热重编译 C++）
+python3 tools/moku_studio.py --host 127.0.0.1 --port 18799
 ```
+
+打开 `http://127.0.0.1:18799` 即可切换「3D 舞台 300×260」和「松果 CAM 模拟屏 640×480」，支持鼠标拖拽旋转、轻搓撸头、猛晃致晕、锁定态检视与一键热重编译 `moku3d_engine.cpp`。
 
 ### 4. 板端快速联调（SSH）
 

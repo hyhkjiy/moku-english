@@ -25,6 +25,18 @@ VALID_MOODS = (
     "thanks",
 )
 
+EXTENDED_3D_MOODS = (
+    "confused",
+    "curious",
+    "dizzy",
+    "flame_up",
+    "listening",
+    "speaking",
+    "working",
+)
+
+ALL_MOODS = VALID_MOODS + EXTENDED_3D_MOODS
+
 VALID_MODES = ("desk", "flashcard", "session")
 VALID_SPEEDS = ("slow", "normal", "fast")
 SPEED_LABELS = {
@@ -47,14 +59,21 @@ DEFAULT_MOOD_PHRASES = {
     "angry": "No Chinese! Try EN",
     "blush": "Aww, thanks!",
     "cheer": "Nailed it! +1 Flame",
+    "confused": "Wait, say that again?",
     "cry": "Oops, try again?",
+    "curious": "Ooh! What's that?",
+    "dizzy": "Whoa, too fast!",
+    "flame_up": "Streak UP! Keep blazing!",
     "happy": "Nice! Tell me more",
     "hug": "Hey! Ready to chat?",
+    "listening": "I'm all ears!",
     "melt": "Feed me English!",
     "ok": "Got it! Well said",
     "sleepy": "Waking up...",
     "sorry": 'Try: "I\'m swamped"',
+    "speaking": "Coffee sounds great today!",
     "thanks": "Great talk today!",
+    "working": "Taking notes...",
 }
 
 DEFAULT_TOPICS = (
@@ -141,7 +160,7 @@ def normalize_mood(mood: str) -> str:
     key = str(mood or "").strip().lower()
     if key == "idle":
         key = "ok"
-    if key not in VALID_MOODS:
+    if key not in ALL_MOODS:
         raise ValueError(f"Unsupported mood: {mood!r}")
     return key
 
@@ -201,12 +220,23 @@ class MokuState:
         self._voice_level = 0.0
         self._renderer = "frames"
         self._poke_seq = 0
+        self._pet_seq = 0
+        self._shake_seq = 0
+        self._flame_burst_seq = 0
+        self._speaking_active = False
+        self._speaking_until = 0.0
+        self._working_until = 0.0
         self._spoken_text = ""
         self._spoken_updated_at = 0.0
         self._offline_topic_idx = 0
         self._card_capture_seq = 0
         self._card_capture_term = ""
         self._card_capture_at = 0.0
+        self._cam_snap_seq = 0
+        self._cam_snap_source = ""
+        self._cam_snap_bytes = 0
+        self._cam_snap_at = 0.0
+        self._cam_snap_model = ""
         self._practice_card: dict[str, Any] | None = None
         self._active_session_key = ""
         self._active_session_turns: list[dict[str, Any]] = []
@@ -516,6 +546,23 @@ class MokuState:
                 "card_capture_term": self._card_capture_term,
             }
 
+    def record_camera_snap(self, source: str = "user", bytes_len: int = 0, model: str = "") -> dict[str, Any]:
+        clean_src = "ai" if str(source or "").strip().lower() == "ai" else "user"
+        with self._lock:
+            self._cam_snap_seq += 1
+            self._cam_snap_source = clean_src
+            self._cam_snap_bytes = max(0, int(bytes_len or 0))
+            self._cam_snap_at = time.time()
+            self._cam_snap_model = str(model or "").strip()[:64]
+            return {
+                "ok": True,
+                "cam_snap_seq": self._cam_snap_seq,
+                "cam_snap_source": self._cam_snap_source,
+                "cam_snap_bytes": self._cam_snap_bytes,
+                "cam_snap_at": round(self._cam_snap_at, 3),
+                "cam_snap_model": self._cam_snap_model,
+            }
+
     def set_practice_card(self, card: dict[str, Any] | None) -> dict[str, Any] | None:
         if card is None:
             with self._lock:
@@ -612,6 +659,10 @@ class MokuState:
             self._speed_dirty_in_session = False
             self._spoken_text = ""
             self._spoken_updated_at = 0.0
+            self._cam_snap_source = ""
+            self._cam_snap_bytes = 0
+            self._cam_snap_at = 0.0
+            self._cam_snap_model = ""
             self._mood = "sleepy"
             self._phrase = f"Waking up... ({label})"
             self._mood_revert_at = None
@@ -642,6 +693,13 @@ class MokuState:
             self._speed_dirty_in_session = False
             self._spoken_text = ""
             self._spoken_updated_at = 0.0
+            self._cam_snap_source = ""
+            self._cam_snap_bytes = 0
+            self._cam_snap_at = 0.0
+            self._cam_snap_model = ""
+            self._speaking_active = False
+            self._speaking_until = 0.0
+            self._working_until = 0.0
             self._practice_card = None
             if error:
                 self._mood = "cry"
@@ -799,6 +857,9 @@ class MokuState:
                 self._card_index = (idx + 1) % len(cards)
             self._mode = "desk"
             self._save_persisted_locked()
+            pending_after = sum(1 for c in self._build_cards_locked() if not c["mastered"])
+            if pending_after == 0 and cards:
+                self._flame_burst_seq += 1
             self._mood = "cheer"
             self._phrase = "Nailed it! +1"
             self._mood_updated_at = time.time()
@@ -809,6 +870,7 @@ class MokuState:
                 "ok": True,
                 "mastered_id": mastered_id,
                 "mastered_count": sum(1 for c in self._build_cards_locked() if c["mastered"]),
+                "flame_burst_seq": self._flame_burst_seq,
                 "mood": self._mood,
                 "phrase": self._phrase,
                 "mode": self._mode,
@@ -945,7 +1007,8 @@ class MokuState:
                 self._custom_cards.insert(0, card)
                 self._active_session_cards += 1
             self._card_index = 0
-            # Trigger cute cartoon capture animation without disrupting Moku's current mood or subtitle
+            # Brief note-taking keyboard pose + cute capture animation WITHOUT disrupting mood or subtitle
+            self._working_until = max(self._working_until, time.monotonic() + 2.2)
             self._card_capture_seq += 1
             self._card_capture_term = normalize_phrase(clean_term, max_len=24)
             self._card_capture_at = time.time()
@@ -1026,6 +1089,7 @@ class MokuState:
             self._custom_cards.insert(0, card)
             self._card_index = 0
             self._active_session_cards += 1
+            self._working_until = max(self._working_until, time.monotonic() + 2.2)
             self._card_capture_seq += 1
             self._card_capture_term = normalize_phrase(native, max_len=24)
             self._card_capture_at = time.time()
@@ -1116,6 +1180,7 @@ class MokuState:
             if self._last_practice_date != today_str:
                 self._streak_days += 1
                 self._last_practice_date = today_str
+                self._flame_burst_seq += 1
             self._sessions_count += 1
             entry = {
                 "session_no": self._sessions_count,
@@ -1181,6 +1246,45 @@ class MokuState:
             self._poke_seq += 1
             return {"ok": True, "poke_seq": self._poke_seq}
 
+    def trigger_pet(self) -> dict[str, Any]:
+        with self._lock:
+            self._pet_seq += 1
+            return {"ok": True, "pet_seq": self._pet_seq}
+
+    def trigger_shake(self) -> dict[str, Any]:
+        with self._lock:
+            self._shake_seq += 1
+            return {"ok": True, "shake_seq": self._shake_seq}
+
+    def trigger_flame_burst(self) -> dict[str, Any]:
+        with self._lock:
+            self._flame_burst_seq += 1
+            return {"ok": True, "flame_burst_seq": self._flame_burst_seq}
+
+    def set_speaking(self, active: bool, duration_s: float | None = None) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if active:
+                self._speaking_active = True
+                if duration_s is not None and duration_s > 0:
+                    self._speaking_until = max(self._speaking_until, now + float(duration_s))
+                else:
+                    self._speaking_until = 0.0
+            else:
+                self._speaking_active = False
+                self._speaking_until = 0.0
+            is_on = self._speaking_active and (self._speaking_until <= 0.0 or now < self._speaking_until)
+            return {"ok": True, "speaking_active": is_on}
+
+    def trigger_working(self, duration_s: float = 2.2) -> dict[str, Any]:
+        dur = float(duration_s)
+        with self._lock:
+            if dur <= 0.0:
+                self._working_until = 0.0
+                return {"ok": True, "working_active": False}
+            self._working_until = max(self._working_until, time.monotonic() + dur)
+            return {"ok": True, "working_active": True}
+
     def set_spoken_text(self, text: str, append: bool = False) -> None:
         cleaned = normalize_phrase(text, max_len=420)
         if not cleaned:
@@ -1233,10 +1337,23 @@ class MokuState:
                 "voice_level": round(self._voice_level, 2),
                 "renderer": self._renderer,
                 "poke_seq": self._poke_seq,
+                "pet_seq": self._pet_seq,
+                "shake_seq": self._shake_seq,
+                "flame_burst_seq": self._flame_burst_seq,
+                "speaking_active": bool(
+                    self._speaking_active
+                    and (self._speaking_until <= 0.0 or time.monotonic() < self._speaking_until)
+                ),
+                "working_active": bool(time.monotonic() < self._working_until),
                 "spoken_text": self._spoken_text,
                 "spoken_updated_at": round(self._spoken_updated_at, 3),
                 "card_capture_seq": self._card_capture_seq,
                 "card_capture_term": self._card_capture_term,
                 "card_capture_at": round(self._card_capture_at, 3),
+                "cam_snap_seq": self._cam_snap_seq,
+                "cam_snap_source": self._cam_snap_source,
+                "cam_snap_bytes": self._cam_snap_bytes,
+                "cam_snap_at": round(self._cam_snap_at, 3),
+                "cam_snap_model": self._cam_snap_model,
                 "practice_card": dict(self._practice_card) if self._practice_card is not None else None,
             }

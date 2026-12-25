@@ -13,13 +13,25 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from moku3d_view import (
+    FLAG_HOLD_TABLET,
     FRONT_PITCH,
     FRONT_YAW,
     FX_BLUSH,
     FX_BOW,
     FX_CONFETTI,
+    FX_CONFUSED,
+    FX_CRY,
+    FX_CURIOUS,
+    FX_FLAME_UP,
+    FX_HINT,
+    FX_HUG,
+    FX_MELT,
     FX_NONE,
+    FX_OK_NOD,
+    FX_PETTING,
+    FX_SPEAKING,
     FX_VIDEO_CALL,
+    IDLE_FIDGET_START_S,
     IDLE_TO_SLEEPY_S,
     Moku3DController,
     Moku3DParams,
@@ -27,13 +39,16 @@ from moku3d_view import (
     OMNI_YAW,
     SLEEPY_TO_SLEEPING_S,
     ST_ANGRY,
+    ST_DIZZY,
     ST_HAPPY,
     ST_IDLE,
     ST_LISTENING,
     ST_SLEEPING,
     ST_SLEEPY,
     ST_WAKING,
+    ST_WORKING,
     ensure_library,
+    streak_flame_scale,
 )
 
 
@@ -176,6 +191,92 @@ class TestMoku3DEngine(unittest.TestCase):
         self.assertLess(OMNI_YAW, 0.0)
         buf = self.renderer.render_bytes(p_omni, width=260, height=208)
         self.assertEqual(len(buf), 260 * 208 * 3)
+
+    def _render_settled(self, state: int, fx: int, voice: float = 0.0, flame_scale: float = 1.0, flags: int = 0) -> bytes:
+        self.renderer.reset()
+        out = b""
+        for i in range(22):
+            t = 0.04 + i * 0.04
+            p = Moku3DParams(state, fx, t, t, 0.04, FRONT_YAW, FRONT_PITCH, 0.0, voice, 0.0, flame_scale, flags)
+            out = self.renderer.render_bytes(p)
+        return out
+
+    def test_all_15_fx_and_visual_distinctness(self) -> None:
+        expected_len = 300 * 260 * 3
+        for fx in range(15):
+            st = ST_SLEEPING if fx == FX_MELT else (ST_SLEEPY if fx == FX_CRY else ST_IDLE)
+            raw = self._render_settled(st, fx, voice=0.75 if fx == FX_SPEAKING else 0.0)
+            self.assertEqual(len(raw), expected_len)
+            self.assertEqual(tuple(raw[0:3]), (250, 246, 238))
+
+        self.assertNotEqual(self._render_settled(ST_SLEEPY, FX_CRY), self._render_settled(ST_SLEEPY, FX_NONE))
+        self.assertNotEqual(self._render_settled(ST_SLEEPING, FX_MELT), self._render_settled(ST_SLEEPING, FX_NONE))
+        self.assertNotEqual(self._render_settled(ST_IDLE, FX_SPEAKING, voice=0.85), self._render_settled(ST_LISTENING, FX_NONE, voice=0.85))
+        self.assertNotEqual(self._render_settled(ST_HAPPY, FX_HUG), self._render_settled(ST_IDLE, FX_OK_NOD))
+        self.assertNotEqual(self._render_settled(ST_IDLE, FX_CONFUSED), self._render_settled(ST_DIZZY, FX_NONE))
+        self.assertNotEqual(self._render_settled(ST_HAPPY, FX_FLAME_UP), self._render_settled(ST_HAPPY, FX_NONE))
+        self.assertNotEqual(self._render_settled(ST_WORKING, FX_NONE), self._render_settled(ST_IDLE, FX_NONE))
+        self.assertNotEqual(self._render_settled(ST_IDLE, FX_HINT), self._render_settled(ST_IDLE, FX_CURIOUS))
+        self.assertNotEqual(self._render_settled(ST_HAPPY, FX_PETTING), self._render_settled(ST_HAPPY, FX_BLUSH))
+
+    def test_flame_scale_streak_changes_pixels(self) -> None:
+        self.assertLess(streak_flame_scale(0), streak_flame_scale(2))
+        self.assertLess(streak_flame_scale(2), streak_flame_scale(5))
+        self.assertLess(streak_flame_scale(5), streak_flame_scale(10))
+        low = self._render_settled(ST_IDLE, FX_NONE, flame_scale=0.6)
+        high = self._render_settled(ST_IDLE, FX_NONE, flame_scale=1.6)
+        self.assertNotEqual(low, high)
+
+    def test_pet_shake_session_states_and_idle_fidgets(self) -> None:
+        ctrl = Moku3DController(300, 260, lib_path=self.lib_path)
+        t0 = 300.0
+        ctrl._last_render_at = t0
+        ctrl._last_interact_at = t0
+        desk_snap = {"mood": "happy", "mode": "desk", "mood_updated_at": 1.0, "streak_days": 7}
+
+        # Gentle back-and-forth drag triggers petting
+        res = None
+        for i, dx in enumerate((10, 10, -10, -10, 10, 10)):
+            r = ctrl.on_drag(dx, 0, now=t0 + i * 0.12)
+            if r:
+                res = r
+        self.assertEqual(res, "petting")
+        p_pet = ctrl.build_params(desk_snap, now=t0 + 0.8)
+        self.assertEqual(p_pet.mood_fx, FX_PETTING)
+        self.assertAlmostEqual(p_pet.flame_scale, 1.26, places=2)
+        ctrl.on_release(now=t0 + 0.9)
+
+        # Rapid wide drag reversals trigger shake -> dizzy
+        ctrl._override_until = 0.0
+        res_shake = None
+        for i, dx in enumerate((30, 30, -30, -30, 30, 30)):
+            r = ctrl.on_drag(dx, 0, now=t0 + 2.0 + i * 0.05)
+            if r:
+                res_shake = r
+        self.assertEqual(res_shake, "dizzy")
+        self.assertEqual(ctrl.build_params(desk_snap, now=t0 + 2.4).state, ST_DIZZY)
+        ctrl.on_release(now=t0 + 2.5)
+
+        # Idle fidget fires between 12s and 45s without blocking sleep at 45s
+        ctrl._override_state = None
+        ctrl._override_until = 0.0
+        ctrl._last_interact_at = t0 + 10.0
+        p_fidget = ctrl.build_params(desk_snap, now=t0 + 10.0 + IDLE_FIDGET_START_S + 0.5)
+        self.assertNotEqual((p_fidget.state, p_fidget.mood_fx), (ST_IDLE, FX_NONE))
+        p_sleep = ctrl.build_params(desk_snap, now=t0 + 10.0 + IDLE_TO_SLEEPY_S + 0.5)
+        self.assertEqual(p_sleep.state, ST_SLEEPY)
+
+        # Active session switches between listening / speaking / working cleanly & preserves Omni tablet flag
+        omni_snap = {"mood": "hug", "mode": "session", "session_mode": "omni", "session_phase": "active", "mood_updated_at": 1.0}
+        ctrl._last_mood_key = "hug"
+        ctrl._last_mood_ts = 1.0
+        ctrl._override_state = None
+        p_spk = ctrl.build_params({**omni_snap, "speaking_active": True}, now=t0 + 80.0, voice_level=0.7)
+        self.assertEqual(p_spk.mood_fx, FX_SPEAKING)
+        self.assertTrue(p_spk.flags & FLAG_HOLD_TABLET)
+        p_wrk = ctrl.build_params({**omni_snap, "working_active": True}, now=t0 + 80.5)
+        self.assertEqual(p_wrk.state, ST_WORKING)
+        self.assertTrue(p_wrk.flags & FLAG_HOLD_TABLET)
 
 
 if __name__ == "__main__":

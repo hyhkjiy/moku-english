@@ -20,6 +20,7 @@ if str(APP_DIR) not in sys.path:
 
 from bridge import MAX_TOOL_RESPONSE_BYTES, MokuBridgeServer
 from state import MokuState, VALID_MOODS
+from vision_snapshot import VisionSnapshotService
 
 
 class TestDeviceAssets(unittest.TestCase):
@@ -336,6 +337,127 @@ class TestMokuBridgeServer(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(fin["missed_saved"], 1)
+
+    def test_extended_3d_moods_and_motion_controls(self) -> None:
+        # Extended 3D moods are accepted by set_moku_mood
+        for ext_mood in ("confused", "curious", "dizzy", "flame_up", "listening", "speaking", "working"):
+            code, res, n = self._post("/tools/set_moku_mood", {"mood": ext_mood, "phrase": f"Test {ext_mood}"})
+            self.assertEqual(code, 200)
+            self.assertEqual(res["mood"], ext_mood)
+            self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+        # save_vocab_card triggers brief working_active without changing mood
+        self.state.set_mood("happy", "Stay happy")
+        code, _, _ = self._post(
+            "/tools/save_vocab_card",
+            {"term": "wind down", "meaning_zh": "放松休息", "kind": "vocab"},
+        )
+        self.assertEqual(code, 200)
+        snap = self.state.snapshot()
+        self.assertEqual(snap["mood"], "happy")
+        self.assertTrue(snap["working_active"])
+
+        # Bridge motion controls increment sequences / toggle flags
+        c1, r1, _ = self._post("/control", {"action": "pet"})
+        c2, r2, _ = self._post("/control", {"action": "shake"})
+        c3, r3, _ = self._post("/control", {"action": "flame_burst"})
+        c4, r4, _ = self._post("/control", {"action": "set_speaking", "active": True, "duration_s": 2.0})
+        c5, r5, _ = self._post("/control", {"action": "set_working", "duration_s": 2.0})
+        self.assertEqual((c1, c2, c3, c4, c5), (200, 200, 200, 200, 200))
+        self.assertGreaterEqual(r1["pet_seq"], 1)
+        self.assertGreaterEqual(r2["shake_seq"], 1)
+        self.assertGreaterEqual(r3["flame_burst_seq"], 1)
+        self.assertTrue(r4["speaking_active"])
+        self.assertTrue(r5["working_active"])
+
+
+class TestVisionSnapshotBridge(unittest.TestCase):
+    def test_look_at_camera_and_pinned_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            latest_jpg = root / "latest.jpg"
+            pinned_jpg = root / "pinned.jpg"
+            live_bytes = b"\xff\xd8\xff\xe0LIVEJPEGDATA\xff\xd9"
+            latest_jpg.write_bytes(live_bytes)
+
+            seen_calls: list[tuple[bytes, str]] = []
+
+            def fake_describe(raw: bytes, prompt: str) -> tuple[str, str]:
+                seen_calls.append((raw, prompt))
+                return ("A ceramic red coffee mug sits beside a compact mechanical keyboard.", "mock-vision-v1")
+
+            vision = VisionSnapshotService(
+                latest_jpg_path=latest_jpg,
+                pinned_jpg_path=pinned_jpg,
+                describe_fn=fake_describe,
+                snap_width=320,
+                snap_height=240,
+                snap_quality=38,
+            )
+            state = MokuState(data_dir=root / "state")
+            server = MokuBridgeServer(state, host="127.0.0.1", port=0, vision_service=vision, quiet=True)
+            server.start()
+            base = f"http://{server.address[0]}:{server.address[1]}"
+
+            def post(path: str, payload: dict) -> tuple[int, dict, int]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        raw = resp.read()
+                        return resp.status, json.loads(raw.decode("utf-8")), len(raw)
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    return err.code, json.loads(raw.decode("utf-8")), len(raw)
+
+            try:
+                # Audio mode rejects look_at_camera
+                state.enter_session("audio")
+                code, err_body, n = post("/tools/look_at_camera", {"focus": "mug"})
+                self.assertEqual(code, 400)
+                self.assertFalse(err_body["ok"])
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+                # Switch to omni -> live snapshot works
+                state.enter_session("omni")
+                code, body, n = post("/tools/look_at_camera", {"focus": "the mug"})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["source"], "live")
+                self.assertEqual(body["resolution"], "320x240")
+                self.assertEqual(body["quality"], 38)
+                self.assertEqual(body["model"], "mock-vision-v1")
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+                self.assertEqual(seen_calls[-1][0], live_bytes)
+                self.assertIn("the mug", seen_calls[-1][1])
+
+                # Pin snapshot manually via /control snap_camera, then overwrite live file
+                code, p_res, _ = post("/control", {"action": "snap_camera"})
+                self.assertEqual(code, 200)
+                self.assertTrue(p_res["ok"])
+                self.assertTrue(pinned_jpg.is_file())
+                latest_jpg.write_bytes(b"\xff\xd8\xff\xe0NEWERLIVE\xff\xd9")
+
+                # look_at_camera consumes pinned frame first
+                code, body2, n2 = post("/tools/look_at_camera", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(body2["source"], "pinned")
+                self.assertEqual(seen_calls[-1][0], live_bytes)
+                self.assertFalse(pinned_jpg.exists())
+                self.assertLessEqual(n2, MAX_TOOL_RESPONSE_BYTES)
+
+                # Health reports latest jpg info and last AI snap metadata
+                with urllib.request.urlopen(f"{base}/health", timeout=3) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["cam_latest_jpg_live"])
+                self.assertEqual(health["cam_snap_source"], "ai")
+                self.assertGreaterEqual(health["cam_snap_seq"], 3)
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

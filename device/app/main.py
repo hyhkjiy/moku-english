@@ -26,6 +26,7 @@ from moku3d_view import Moku3DController
 from o5_runner import O5Runner, read_system_volume
 from server_client import DeviceServerClient
 from state import MokuState, SPEED_DESCS, SPEED_LABELS, SPEED_TAGS, VALID_MOODS
+from vision_snapshot import VisionSnapshotService
 
 W, H = 640, 480
 SPRITE_SIZE = 260
@@ -309,8 +310,19 @@ class FrameCache:
         self.moods_meta: dict[str, Any] = self.manifest.get("moods", {})
         self._cache: OrderedDict[str, list[tuple[Any, int]]] = OrderedDict()
 
+    FALLBACK_MOOD_MAP = {
+        "confused": "sorry",
+        "curious": "happy",
+        "dizzy": "sorry",
+        "flame_up": "cheer",
+        "listening": "ok",
+        "speaking": "happy",
+        "working": "ok",
+    }
+
     def get_frames(self, mood: str) -> list[tuple[Any, int]]:
-        key = mood if mood in self.moods_meta else ("happy" if "happy" in self.moods_meta else next(iter(self.moods_meta)))
+        mapped = self.FALLBACK_MOOD_MAP.get(mood, mood)
+        key = mapped if mapped in self.moods_meta else ("happy" if "happy" in self.moods_meta else next(iter(self.moods_meta)))
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
@@ -367,7 +379,13 @@ class MokuDeviceApp:
             default_config=Path(self.server_client.o5_config_path),
             default_log=DEFAULT_DATA_DIR / "o5_harness.log",
         )
-        self.bridge = MokuBridgeServer(self.state, o5_runner=self.o5_runner, quiet=True)
+        self.vision_service = VisionSnapshotService()
+        self.bridge = MokuBridgeServer(
+            self.state,
+            o5_runner=self.o5_runner,
+            vision_service=self.vision_service,
+            quiet=True,
+        )
         self.moku3d = Moku3DController(STAGE_W, STAGE_H)
         if self.moku3d.available:
             self.frames = None
@@ -390,6 +408,8 @@ class MokuDeviceApp:
         self._stage_moved = 0.0
         self._stage_last = (0, 0)
         self._last_poke_seq = 0
+        self._last_pet_seq = 0
+        self._last_shake_seq = 0
         self._last_subtitle_key = ""
         self._subtitle_page = 0
         self._subtitle_page_at = 0.0
@@ -399,6 +419,10 @@ class MokuDeviceApp:
         self._last_capture_seq = 0
         self._capture_anim_start = -10.0
         self._capture_anim_term = ""
+        self._last_cam_snap_seq = 0
+        self._cam_snap_flash_at = -10.0
+        self._cam_snap_badge_text = ""
+        self._cam_snap_badge_kind = ""
 
         self._cur_mood = ""
         self._frame_idx = 0
@@ -407,7 +431,14 @@ class MokuDeviceApp:
     def _request_stop(self, _signum=None, _frame=None) -> None:
         self._stop_requested = True
 
-    def _hit_button(self, x: int, y: int, mode: str, controls_open: bool = False) -> str | None:
+    def _hit_button(
+        self,
+        x: int,
+        y: int,
+        mode: str,
+        controls_open: bool = False,
+        session_mode: str = "",
+    ) -> str | None:
         if controls_open:
             if in_rect(x, y, RECT_BACK) or in_rect(x, y, RECT_CTRL_DONE):
                 return "ctrl_close"
@@ -429,6 +460,8 @@ class MokuDeviceApp:
                 return "open_controls"
             if in_rect(x, y, RECT_BTN_STOP_SESSION):
                 return "stop_session"
+            if session_mode == "omni" and in_rect(x, y, RECT_TABLET):
+                return "snap_camera"
             if in_rect(x, y, RECT_SESSION_BUBBLE) and self._subtitle_pages > 1:
                 return "next_subtitle_page"
             return None
@@ -499,6 +532,11 @@ class MokuDeviceApp:
             self.o5_runner.start(mode="omni", practice_card=None)
         elif btn == "stop_session":
             self.o5_runner.stop()
+        elif btn == "snap_camera":
+            res = self.vision_service.pin_current_snapshot()
+            if res.get("ok"):
+                self.state.record_camera_snap(source="user", bytes_len=int(res.get("bytes") or 0))
+                self.moku3d.note_activity()
         elif btn == "next_subtitle_page":
             self._subtitle_page = (self._subtitle_page + 1) % max(1, self._subtitle_pages)
             self._subtitle_page_at = time.monotonic()
@@ -712,15 +750,39 @@ class MokuDeviceApp:
         # Tiny front webcam lens dot on top bezel
         canvas.draw_circle(tx + tw // 2, ty + 8, 3, c["muted"], thickness=-1)
 
+        # Detect newly captured snapshot (user tap or AI look_at_camera)
+        cur_snap_seq = int(snap.get("cam_snap_seq") or 0)
+        if cur_snap_seq != self._last_cam_snap_seq:
+            self._last_cam_snap_seq = cur_snap_seq
+            src = str(snap.get("cam_snap_source") or "")
+            nbytes = int(snap.get("cam_snap_bytes") or 0)
+            if src in ("ai", "user"):
+                kb = max(1, (nbytes + 512) // 1024) if nbytes > 0 else 0
+                self._cam_snap_flash_at = now
+                self._cam_snap_badge_kind = src
+                prefix = "AI" if src == "ai" else "SNAP"
+                self._cam_snap_badge_text = f"{prefix} {kb}KB" if kb > 0 else prefix
+
+        snap_elapsed = now - self._cam_snap_flash_at
+        show_snap_badge = (0.0 <= snap_elapsed < 3.5) and bool(self._cam_snap_badge_text)
+
         # Inner live camera viewport
         cam_img = self._load_cam_preview()
         if cam_img is not None:
             canvas.draw_image(CAM_VIEW_X, CAM_VIEW_Y, cam_img)
-            # Crisp LIVE badge in corner
-            canvas.draw_rect(CAM_VIEW_X + 6, CAM_VIEW_Y + 6, 54, 18, c["ink"], thickness=-1)
-            dot_col = c["danger"] if (int(now * 2.5) % 2 == 0) else c["flame"]
-            canvas.draw_circle(CAM_VIEW_X + 15, CAM_VIEW_Y + 15, 4, dot_col, thickness=-1)
-            canvas.draw_string(CAM_VIEW_X + 23, CAM_VIEW_Y + 7, "LIVE", c["white"], scale=0.44, wrap=False)
+            if 0.0 <= snap_elapsed < 0.25:
+                canvas.draw_rect(CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H, c["white"], thickness=3)
+            if show_snap_badge:
+                badge_bg = c["sage"] if self._cam_snap_badge_kind == "ai" else c["flame"]
+                tw_b, _ = _text_size(self.image, self._cam_snap_badge_text, 0.44)
+                bw_b = max(58, tw_b + 14)
+                canvas.draw_rect(CAM_VIEW_X + 6, CAM_VIEW_Y + 6, bw_b, 18, badge_bg, thickness=-1)
+                canvas.draw_string(CAM_VIEW_X + 13, CAM_VIEW_Y + 7, self._cam_snap_badge_text, c["white"], scale=0.44, wrap=False)
+            else:
+                # Idle local preview badge (no continuous AI streaming)
+                canvas.draw_rect(CAM_VIEW_X + 6, CAM_VIEW_Y + 6, 86, 18, c["charcoal"], thickness=-1)
+                canvas.draw_circle(CAM_VIEW_X + 15, CAM_VIEW_Y + 15, 4, c["sage"], thickness=-1)
+                canvas.draw_string(CAM_VIEW_X + 23, CAM_VIEW_Y + 7, "CAM · TAP", c["white"], scale=0.42, wrap=False)
         else:
             slate = self.image.Color.from_rgb(36, 40, 48)
             _draw_box(canvas, (CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H), slate, border=c["ink"], border_w=1)
@@ -854,7 +916,7 @@ class MokuDeviceApp:
             short_pt = pt if len(pt) <= 14 else pt[:12].rstrip() + "…"
             mode_label = f"词卡复盘 · {short_pt}" if phase == "active" else f"连接词卡 · {short_pt}"
         elif phase == "active":
-            mode_label = "Omni 视频通话" if is_omni else "Audio 对话中"
+            mode_label = "Omni 看物" if is_omni else "Audio 对话中"
         else:
             mode_label = "Omni 视频连接中..." if is_omni else "Audio 连接中..."
         canvas.draw_string(38, 12, f"{mode_label}  {elapsed}", c["ink"], scale=0.60, wrap=False)
@@ -893,10 +955,10 @@ class MokuDeviceApp:
             if isinstance(practice_card, dict) and practice_card.get("term"):
                 hint = "正在复盘上次情境 · 拖转/戳戳 Moku"
             else:
-                hint = "镜头已开启 · 举起物体给 Moku 看" if is_omni else "拖转/戳戳 Moku · 说中文会生气"
+                hint = "点画面截帧 · 开口让 Moku 看" if is_omni else "拖转/戳戳 Moku · 说中文会生气"
         else:
             hint = "正在连接 MiniCPM-o 5..."
-        canvas.draw_string(24, 420, hint, c["muted"], scale=0.56 if is_omni else 0.60, wrap=False)
+        canvas.draw_string(24, 420, hint, c["muted"], scale=0.52 if is_omni else 0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
         self._draw_button(RECT_BTN_STOP_SESSION, "结束对话", stop_fill, c["white"], scale=0.80)
@@ -1114,6 +1176,16 @@ class MokuDeviceApp:
                     self._last_poke_seq = cur_poke_seq
                     self.moku3d.on_poke(t0)
 
+                cur_pet_seq = int(snap_cur.get("pet_seq") or 0)
+                if cur_pet_seq != self._last_pet_seq:
+                    self._last_pet_seq = cur_pet_seq
+                    self.moku3d.on_pet(t0)
+
+                cur_shake_seq = int(snap_cur.get("shake_seq") or 0)
+                if cur_shake_seq != self._last_shake_seq:
+                    self._last_shake_seq = cur_shake_seq
+                    self.moku3d.on_shake(t0)
+
                 cur_cap_seq = int(snap_cur.get("card_capture_seq") or 0)
                 if cur_cap_seq != self._last_capture_seq:
                     self._last_capture_seq = cur_cap_seq
@@ -1135,7 +1207,13 @@ class MokuDeviceApp:
                     if not self._was_pressed:
                         self._was_pressed = True
                         self._press_pos = (x, y)
-                        btn = self._hit_button(x, y, mode_cur, ctrl_open)
+                        btn = self._hit_button(
+                            x,
+                            y,
+                            mode_cur,
+                            ctrl_open,
+                            session_mode=str(snap_cur.get("session_mode") or ""),
+                        )
                         if btn is not None:
                             self._pressed_btn = btn
                             self._stage_touch = False

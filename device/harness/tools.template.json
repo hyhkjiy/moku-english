@@ -11,12 +11,17 @@
           "enum": [
             "happy",
             "cheer",
+            "flame_up",
             "ok",
             "blush",
+            "hug",
             "sorry",
+            "confused",
+            "curious",
+            "dizzy",
             "cry",
             "angry",
-            "hug",
+            "working",
             "thanks",
             "sleepy",
             "melt"
@@ -126,6 +131,23 @@
     "foreground": true,
     "background": true,
     "timeoutSeconds": 5
+  },
+  {
+    "name": "look_at_camera",
+    "description": "Capture ONE compressed low-resolution snapshot from the rear camera on demand and describe what is visible. Use ONLY in Show & Tell camera mode at key moments when the user holds something up or asks you to look.",
+    "url": "http://127.0.0.1:18790/tools/look_at_camera",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "focus": {
+          "type": "string",
+          "description": "Optional short hint of what to inspect (e.g. 'the mug', 'label text', 'keyboard')."
+        }
+      }
+    },
+    "foreground": true,
+    "background": false,
+    "timeoutSeconds": 10
   },
   {
     "name": "finish_session",

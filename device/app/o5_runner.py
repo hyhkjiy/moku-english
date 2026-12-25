@@ -25,6 +25,11 @@ READY_MARKERS = (
     "aec ready",
 )
 CAM_PREVIEW_PATH = Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb"))
+CAM_LATEST_JPG_PATH = Path(os.environ.get("MOKU_CAM_LATEST_JPG_PATH", "/tmp/moku_cam_latest.jpg"))
+CAM_PINNED_JPG_PATH = Path(os.environ.get("MOKU_CAM_PINNED_JPG_PATH", "/tmp/moku_cam_pinned.jpg"))
+SNAP_WIDTH = int(os.environ.get("MOKU_SNAP_WIDTH", "320"))
+SNAP_HEIGHT = int(os.environ.get("MOKU_SNAP_HEIGHT", "240"))
+SNAP_QUALITY = max(20, min(70, int(os.environ.get("MOKU_SNAP_QUALITY", "38"))))
 
 
 SPEED_DIRECTIVES = {
@@ -34,6 +39,7 @@ SPEED_DIRECTIVES = {
 }
 _PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
 _CARD_PRACTICE_RE = re.compile(r"\n*\[CARD_PRACTICE\].*?\[/CARD_PRACTICE\]\s*", re.DOTALL)
+_CAMERA_MODE_RE = re.compile(r"\n*\[CAMERA_SNAPSHOT_MODE\].*?\[/CAMERA_SNAPSHOT_MODE\]\s*", re.DOTALL)
 _AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
 DEFAULT_VOLUME_SCALE = 0.3
 MIN_O5_OUTPUT_VOLUME = 10
@@ -86,6 +92,51 @@ def apply_card_practice_to_prompt(prompt: str, practice_card: dict[str, Any] | N
     lines.append("[/CARD_PRACTICE]")
     block = "\n".join(lines)
     return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def apply_camera_mode_to_prompt(prompt: str, camera_enabled: bool = False) -> str:
+    """Replace, append, or strip the idempotent [CAMERA_SNAPSHOT_MODE] directive block."""
+    cleaned = _CAMERA_MODE_RE.sub("", str(prompt or "")).strip()
+    if not camera_enabled:
+        return cleaned
+    block = (
+        "[CAMERA_SNAPSHOT_MODE]\n"
+        "Show & Tell camera preview is LIVE on the user's screen, but continuous video is NOT streamed to save bandwidth.\n"
+        "When the user holds something up, asks 'what is this?' / 'look at this', or wants you to inspect an object, "
+        "call `look_at_camera(focus)` ONCE to grab a single compressed snapshot, then react vividly in 1-2 short English sentences. "
+        "Do NOT call `look_at_camera` on every turn when nothing new is shown.\n"
+        "[/CAMERA_SNAPSHOT_MODE]"
+    )
+    return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def _find_camera_feeder_script() -> Path | None:
+    env_path = os.environ.get("MOKU_CAMERA_FEEDER_PATH", "").strip()
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    here = Path(__file__).resolve().parent
+    candidates.append(here / "harness" / "moku_camera_feeder.py")
+    candidates.append(here.parent / "harness" / "moku_camera_feeder.py")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _cleanup_camera_files() -> None:
+    for p in (
+        CAM_PREVIEW_PATH,
+        CAM_PREVIEW_PATH.with_name(CAM_PREVIEW_PATH.name + ".tmp"),
+        CAM_LATEST_JPG_PATH,
+        CAM_LATEST_JPG_PATH.with_name(CAM_LATEST_JPG_PATH.name + ".tmp"),
+        CAM_PINNED_JPG_PATH,
+        CAM_PINNED_JPG_PATH.with_name(CAM_PINNED_JPG_PATH.name + ".tmp"),
+    ):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def write_system_volume(volume: int, configs_path: Path = Path("/boot/configs")) -> bool:
@@ -225,6 +276,7 @@ class O5Runner:
         default_log: Path | None = None,
         harness_dir: Path | None = None,
         command_override: list[str] | None = None,
+        camera_preview_cmd_override: list[str] | None = None,
         almost_ready_s: float = 6.0,
         follow_system_volume: bool = True,
         system_configs_path: Path | None = None,
@@ -235,6 +287,7 @@ class O5Runner:
         self.default_log = Path(default_log or "/root/.config/moku_english/o5_harness.log")
         self.harness_dir = harness_dir
         self._command_override = command_override
+        self._camera_preview_cmd_override = camera_preview_cmd_override
         self.almost_ready_s = float(almost_ready_s)
         self.follow_system_volume = bool(follow_system_volume)
         self.system_configs_path = Path(system_configs_path or "/boot/configs")
@@ -246,6 +299,8 @@ class O5Runner:
 
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
+        self._cam_proc: subprocess.Popen | None = None
+        self._cam_log_fh = None
         self._watch_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._stderr_fh = None
@@ -261,16 +316,117 @@ class O5Runner:
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             pid = self._proc.pid if running and self._proc is not None else None
+            cam_running = self._cam_proc is not None and self._cam_proc.poll() is None
+            cam_pid = self._cam_proc.pid if cam_running and self._cam_proc is not None else None
             sys_vol = read_system_volume(self.system_configs_path, fallback=65)
             vol_scale = read_system_volume_scale(self.system_configs_path)
             return {
                 "running": running,
                 "pid": pid,
                 "mode": self._active_mode if running else "",
+                "cam_preview_running": cam_running,
+                "cam_preview_pid": cam_pid,
                 "log_file": str(self._active_log),
                 "system_volume": sys_vol,
                 "o5_output_volume": map_ui_volume_to_o5(sys_vol, scale=vol_scale),
             }
+
+    def _close_cam_log(self) -> None:
+        fh = self._cam_log_fh
+        self._cam_log_fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def _start_camera_preview(self, log_dir: Path) -> bool:
+        self._stop_camera_preview()
+        snap_args = [
+            "--preview-only",
+            "--snap-width",
+            str(SNAP_WIDTH),
+            "--snap-height",
+            str(SNAP_HEIGHT),
+            "--snap-quality",
+            str(SNAP_QUALITY),
+        ]
+        if self._camera_preview_cmd_override is not None:
+            cmd = [*self._camera_preview_cmd_override, *snap_args]
+        elif self._command_override is not None:
+            return False
+        else:
+            feeder = _find_camera_feeder_script()
+            if feeder is None:
+                return False
+            cmd = [sys.executable, str(feeder), "512", "384", "--fps", "15", *snap_args]
+
+        cam_log_fh = None
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            cam_log = log_dir / "cam_preview.log"
+            cam_log.write_text("", encoding="utf-8")
+            cam_log_fh = cam_log.open("wb")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=cam_log_fh,
+                stderr=cam_log_fh,
+                start_new_session=True,
+            )
+            with self._lock:
+                self._cam_proc = proc
+                self._cam_log_fh = cam_log_fh
+            return True
+        except OSError:
+            if cam_log_fh is not None:
+                try:
+                    cam_log_fh.close()
+                except Exception:
+                    pass
+            return False
+
+    def _stop_camera_preview(self) -> None:
+        with self._lock:
+            cam_proc = self._cam_proc
+            self._cam_proc = None
+        if cam_proc is not None and cam_proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(cam_proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    cam_proc.terminate()
+                except Exception:
+                    pass
+            try:
+                cam_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(cam_proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        cam_proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    cam_proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+        self._close_cam_log()
+        _cleanup_camera_files()
+        if sys.platform == "linux":
+            try:
+                subprocess.run(
+                    ["pkill", "-TERM", "-f", "[m]oku_camera_feeder.py"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1,
+                )
+            except Exception:
+                pass
 
     def _sync_config_volume(
         self,
@@ -279,6 +435,8 @@ class O5Runner:
         speed: str | None = None,
         practice_card: dict[str, Any] | None = None,
         update_practice_card: bool = False,
+        camera_enabled: bool = False,
+        update_camera_mode: bool = False,
     ) -> int | None:
         if not cfg_path.is_file():
             return None
@@ -287,6 +445,16 @@ class O5Runner:
             if not isinstance(data, dict):
                 return None
             changed = False
+            # Always keep o5-harness-rs in audio-only mode (no continuous video stream to AI)
+            fg_sec = data.setdefault("foreground", {})
+            if fg_sec.get("mode") != "audio":
+                fg_sec["mode"] = "audio"
+                changed = True
+            video_sec = data.setdefault("video", {})
+            if video_sec.get("enabled") is not False:
+                video_sec["enabled"] = False
+                changed = True
+
             o5_vol: int | None = None
             if explicit_volume is not None or self.follow_system_volume:
                 ui_vol = (
@@ -315,13 +483,14 @@ class O5Runner:
                 if log_sec.get("level") != "debug":
                     log_sec["level"] = "debug"
                     changed = True
-            if speed is not None or update_practice_card:
-                fg_sec = data.setdefault("foreground", {})
+            if speed is not None or update_practice_card or update_camera_mode:
                 updated_prompt = str(fg_sec.get("taskPrompt", ""))
                 if speed is not None:
                     updated_prompt = apply_speed_to_prompt(updated_prompt, speed)
                 if update_practice_card:
                     updated_prompt = apply_card_practice_to_prompt(updated_prompt, practice_card)
+                if update_camera_mode:
+                    updated_prompt = apply_camera_mode_to_prompt(updated_prompt, camera_enabled=camera_enabled)
                 if fg_sec.get("taskPrompt") != updated_prompt:
                     fg_sec["taskPrompt"] = updated_prompt
                     changed = True
@@ -460,6 +629,18 @@ class O5Runner:
                 level = max(level, min(1.0, 0.40 + down_kb / 60.0))
         return max(0.0, min(1.0, level))
 
+    def _is_moku_output_active(self, text: str) -> bool:
+        m_db = list(_HWREF_DB_RE.finditer(text))
+        if m_db and float(m_db[-1].group(2)) > -36.0:
+            return True
+        m_ref = list(_REF_ACTIVE_RE.finditer(text))
+        if m_ref and float(m_ref[-1].group(1)) > 15.0:
+            return True
+        m_dn = list(_DOWN_KB_RE.finditer(text))
+        if m_dn and float(m_dn[-1].group(1)) >= 4.0:
+            return True
+        return False
+
     def _read_new_lines(self, path: Path, pos_attr: str) -> list[str]:
         try:
             if not path.is_file():
@@ -495,7 +676,9 @@ class O5Runner:
             if proc.poll() is not None:
                 if not self._stop_event.is_set():
                     rc = proc.returncode
+                    self._stop_camera_preview()
                     self.state.flush_session_log(self._active_mode or "audio")
+                    self.state.set_speaking(False)
                     self.state.set_voice_level(0.0)
                     self.state.exit_session(error=f"O5 exited ({rc})" if rc else None)
                 return
@@ -505,12 +688,15 @@ class O5Runner:
             for ln in new_lines:
                 if "[打断]" in ln:
                     self._turn_interrupted = True
+                    self.state.set_speaking(False)
                 m_say = _SPOKEN_TURN_RE.search(ln)
                 if m_say:
                     spoken = m_say.group(1).strip()
                     if spoken:
                         append = (not self._turn_interrupted) and (now_mono - self._last_spoken_ts <= 1.5)
                         gap_s = max(0.0, now_mono - self._prev_turn_ts)
+                        speak_dur = max(1.8, min(4.8, len(spoken) * 0.065))
+                        self.state.set_speaking(True, duration_s=speak_dur)
                         self.state.set_spoken_text(spoken, append=append)
                         self.state.record_chat_turn(
                             "moku",
@@ -536,6 +722,8 @@ class O5Runner:
                     switched_happy = True
             else:
                 self.state.set_voice_level(self._estimate_voice_level(text))
+                if self._is_moku_output_active(text):
+                    self.state.set_speaking(True, duration_s=1.0)
             self._stop_event.wait(0.25)
 
     def _close_stderr(self) -> None:
@@ -563,12 +751,9 @@ class O5Runner:
         cfg = Path(config_path) if config_path else self.default_config
         log = Path(log_path) if log_path else self.default_log
         stderr_log = log.with_name("o5_stderr.log")
-        for p in (CAM_PREVIEW_PATH, CAM_PREVIEW_PATH.with_name(CAM_PREVIEW_PATH.name + ".tmp")):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _cleanup_camera_files()
 
+        camera_enabled = clean_mode == "omni"
         enriched_card = self.state.set_practice_card(practice_card)
         if config_path is None and cfg.is_file():
             cur_speed = str(self.state.snapshot().get("speed") or "normal")
@@ -581,6 +766,8 @@ class O5Runner:
                     speed=cur_speed,
                     practice_card=enriched_card,
                     update_practice_card=True,
+                    camera_enabled=camera_enabled,
+                    update_camera_mode=True,
                 )
                 self._capture_alsa_baseline()
             else:
@@ -590,10 +777,13 @@ class O5Runner:
                     speed=cur_speed,
                     practice_card=enriched_card,
                     update_practice_card=True,
+                    camera_enabled=camera_enabled,
+                    update_camera_mode=True,
                 )
 
+        # Always run o5-harness-rs in audio mode so no continuous video stream is pushed to AI.
         if self._command_override is not None:
-            cmd = [*self._command_override, "--headless", "--mode", clean_mode, "--config", str(cfg), "--log-file", str(log)]
+            cmd = [*self._command_override, "--headless", "--mode", "audio", "--config", str(cfg), "--log-file", str(log)]
             cwd = None
         else:
             if not cfg.is_file():
@@ -604,7 +794,7 @@ class O5Runner:
                 self.state.set_mood("cry", "O5 binary not ready", duration_s=3.0, revert_mood="happy", revert_phrase="Tap for a quick flashcard")
                 return {"ok": False, "error": "No executable o5-harness-rs found in /maixapp/modelbest/"}
             bin_path = hdir / "o5-harness-rs"
-            cmd = [str(bin_path), "--headless", "--mode", clean_mode, "--config", str(cfg), "--log-file", str(log)]
+            cmd = [str(bin_path), "--headless", "--mode", "audio", "--config", str(cfg), "--log-file", str(log)]
             cwd = str(hdir)
 
         try:
@@ -614,6 +804,10 @@ class O5Runner:
             stderr_fh = stderr_log.open("wb")
         except OSError as exc:
             return {"ok": False, "error": f"Cannot prepare log dir: {exc}"}
+
+        cam_preview_started = False
+        if camera_enabled:
+            cam_preview_started = self._start_camera_preview(log.parent)
 
         env = os.environ.copy()
         env.setdefault("HOME", "/root")
@@ -631,6 +825,7 @@ class O5Runner:
                 start_new_session=True,
             )
         except OSError as exc:
+            self._stop_camera_preview()
             try:
                 stderr_fh.close()
             except Exception:
@@ -656,7 +851,15 @@ class O5Runner:
             )
             self._watch_thread.start()
 
-        return {"ok": True, "pid": proc.pid, "mode": clean_mode, "log_file": str(log), "stderr_log": str(stderr_log)}
+        return {
+            "ok": True,
+            "pid": proc.pid,
+            "mode": clean_mode,
+            "o5_mode": "audio",
+            "cam_preview_running": cam_preview_started,
+            "log_file": str(log),
+            "stderr_log": str(stderr_log),
+        }
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -697,23 +900,10 @@ class O5Runner:
         if watcher is not None:
             watcher.join(timeout=1.5)
         self._close_stderr()
+        self._stop_camera_preview()
         self._restore_alsa_baseline()
+        self.state.set_speaking(False)
         self.state.set_voice_level(0.0)
-        for p in (CAM_PREVIEW_PATH, CAM_PREVIEW_PATH.with_name(CAM_PREVIEW_PATH.name + ".tmp")):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if sys.platform == "linux":
-            try:
-                subprocess.run(
-                    ["pkill", "-TERM", "-f", "[m]oku_camera_feeder.py"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1,
-                )
-            except Exception:
-                pass
         if was_running or self.state.snapshot().get("mode") == "session":
             self.state.flush_session_log(prev_mode)
             self.state.exit_session()

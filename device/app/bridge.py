@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from state import MokuState, VALID_MODES, VALID_MOODS
+from state import ALL_MOODS, MokuState, VALID_MODES, VALID_MOODS
 
 MAX_BODY_BYTES = 16 * 1024
 MAX_TOOL_RESPONSE_BYTES = 1200
@@ -52,17 +52,24 @@ def _encode_json(payload: dict[str, Any], max_bytes: int | None = None) -> bytes
         raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
         if len(raw) <= max_bytes:
             return raw
-    for key in ("topic", "summary", "phrase", "error"):
-        if key in trimmed and isinstance(trimmed[key], str) and len(trimmed[key]) > 48:
-            trimmed[key] = trimmed[key][:45] + "..."
-            raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
-            if len(raw) <= max_bytes:
-                return raw
+    for key in ("observation", "topic", "summary", "phrase", "error"):
+        if key in trimmed and isinstance(trimmed[key], str):
+            val = trimmed[key]
+            if len(val) > 240:
+                trimmed[key] = val[:237].rstrip() + "..."
+                raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+                if len(raw) <= max_bytes:
+                    return raw
+            if len(val) > 48:
+                trimmed[key] = val[:45] + "..."
+                raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+                if len(raw) <= max_bytes:
+                    return raw
     fallback = {"ok": bool(payload.get("ok", True)), "truncated": True}
     return json.dumps(fallback, ensure_ascii=False).encode("utf-8")
 
 
-def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
+def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_service: Any | None = None):
     class MokuBridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -109,11 +116,31 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                 snap = state.snapshot()
                 o5_running = bool(o5_runner.is_running()) if o5_runner is not None else False
                 sys_vol = None
+                cam_preview_running = False
                 if o5_runner is not None and hasattr(o5_runner, "status"):
                     try:
-                        sys_vol = o5_runner.status().get("system_volume")
+                        st_o5 = o5_runner.status()
+                        sys_vol = st_o5.get("system_volume")
+                        cam_preview_running = bool(st_o5.get("cam_preview_running", False))
                     except Exception:
                         sys_vol = None
+                        cam_preview_running = False
+                if vision_service is not None and hasattr(vision_service, "latest_jpg_info"):
+                    try:
+                        cam_latest_live, cam_latest_bytes = vision_service.latest_jpg_info()
+                    except Exception:
+                        cam_latest_live, cam_latest_bytes = (False, 0)
+                else:
+                    jpg_path = Path(os.environ.get("MOKU_CAM_LATEST_JPG_PATH", "/tmp/moku_cam_latest.jpg"))
+                    try:
+                        if jpg_path.is_file():
+                            st_jpg = jpg_path.stat()
+                            cam_latest_bytes = int(st_jpg.st_size)
+                            cam_latest_live = (time.time() - st_jpg.st_mtime) <= 4.0 and 4 <= cam_latest_bytes <= 128 * 1024
+                        else:
+                            cam_latest_live, cam_latest_bytes = (False, 0)
+                    except OSError:
+                        cam_latest_live, cam_latest_bytes = (False, 0)
                 self._send_json(
                     200,
                     {
@@ -132,6 +159,12 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                         "renderer": snap.get("renderer", "frames"),
                         "voice_level": snap.get("voice_level", 0.0),
                         "cam_preview_live": Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb")).is_file(),
+                        "cam_preview_running": cam_preview_running,
+                        "cam_latest_jpg_live": cam_latest_live,
+                        "cam_latest_jpg_bytes": cam_latest_bytes,
+                        "cam_snap_seq": int(snap.get("cam_snap_seq") or 0),
+                        "cam_snap_bytes": int(snap.get("cam_snap_bytes") or 0),
+                        "cam_snap_source": str(snap.get("cam_snap_source") or ""),
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],
                         "mem_avail_mb": read_mem_avail_mb(),
@@ -174,7 +207,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                 if not isinstance(mood, str) or not mood.strip():
                     self._send_json(
                         400,
-                        {"ok": False, "error": "mood is required", "valid_moods": list(VALID_MOODS)},
+                        {"ok": False, "error": "mood is required", "valid_moods": list(ALL_MOODS)},
                         is_tool=True,
                     )
                     return
@@ -190,7 +223,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                 except ValueError as exc:
                     self._send_json(
                         400,
-                        {"ok": False, "error": str(exc), "valid_moods": list(VALID_MOODS)},
+                        {"ok": False, "error": str(exc), "valid_moods": list(ALL_MOODS)},
                         is_tool=True,
                     )
                     return
@@ -199,6 +232,26 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
 
             if path == "/tools/get_today_mission":
                 self._send_json(200, state.get_today_mission(), is_tool=True)
+                return
+
+            if path == "/tools/look_at_camera":
+                if vision_service is None:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "Vision snapshot service unavailable"},
+                        is_tool=True,
+                    )
+                    return
+                focus = str(args.get("focus") or "")
+                session_mode = str(state.snapshot().get("session_mode") or "")
+                res = vision_service.look_at_camera(focus=focus, session_mode=session_mode)
+                if res.get("ok"):
+                    state.record_camera_snap(
+                        source="ai",
+                        bytes_len=int(res.get("bytes") or 0),
+                        model=str(res.get("model") or ""),
+                    )
+                self._send_json(200 if res.get("ok") else 400, res, is_tool=True)
                 return
 
             if path == "/tools/log_english_tip":
@@ -250,6 +303,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                     limit = max(1, min(8, int(args.get("limit") or 5)))
                 except (TypeError, ValueError):
                     limit = 5
+                state.trigger_working(2.0)
                 self._send_json(200, state.query_recent_chat_logs(days=days, limit=limit, query=query), is_tool=True)
                 return
 
@@ -287,8 +341,35 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                     self._send_json(200, state.cycle_mood())
                 elif action == "poke":
                     self._send_json(200, state.trigger_poke())
+                elif action == "pet":
+                    self._send_json(200, state.trigger_pet())
+                elif action == "shake":
+                    self._send_json(200, state.trigger_shake())
+                elif action == "flame_burst":
+                    self._send_json(200, state.trigger_flame_burst())
+                elif action == "set_speaking":
+                    dur = args.get("duration_s")
+                    self._send_json(
+                        200,
+                        state.set_speaking(bool(args.get("active", True)), duration_s=float(dur) if dur is not None else None),
+                    )
+                elif action == "set_working":
+                    dur = float(args.get("duration_s", 2.5))
+                    self._send_json(200, state.trigger_working(dur))
                 elif action == "trigger_capture_fx":
                     self._send_json(200, state.trigger_card_capture(str(args.get("term") or "")))
+                elif action == "snap_camera":
+                    if vision_service is None:
+                        self._send_json(503, {"ok": False, "error": "Vision snapshot service unavailable"})
+                        return
+                    res = vision_service.pin_current_snapshot()
+                    if res.get("ok"):
+                        rec = state.record_camera_snap(
+                            source="user",
+                            bytes_len=int(res.get("bytes") or 0),
+                        )
+                        res = {**res, "cam_snap_seq": rec["cam_snap_seq"]}
+                    self._send_json(200 if res.get("ok") else 400, res)
                 elif action == "practice_current_card":
                     if o5_runner is None:
                         self._send_json(503, {"ok": False, "error": "O5 runner unavailable"})
@@ -374,10 +455,12 @@ class MokuBridgeServer:
         host: str | None = None,
         port: int | None = None,
         o5_runner: Any | None = None,
+        vision_service: Any | None = None,
         quiet: bool = True,
     ) -> None:
         self.state = state
         self.o5_runner = o5_runner
+        self.vision_service = vision_service
         self.host = host if host is not None else os.environ.get("MOKU_BRIDGE_HOST", "127.0.0.1")
         self.port = int(port) if port is not None else int(os.environ.get("MOKU_BRIDGE_PORT", "18790"))
         self.quiet = quiet
@@ -394,7 +477,7 @@ class MokuBridgeServer:
     def start(self) -> None:
         if self._server is not None:
             return
-        handler = _make_handler(self.state, self.o5_runner, self.quiet)
+        handler = _make_handler(self.state, self.o5_runner, self.quiet, vision_service=self.vision_service)
         self._server = _ReusableThreadingHTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
