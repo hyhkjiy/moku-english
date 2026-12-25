@@ -19,8 +19,8 @@ for p in (APP_DIR, HARNESS_DIR, SERVER_DIR):
         sys.path.insert(0, str(p))
 
 from app import MokuServer
-from apply_config import build_config
-from o5_runner import O5Runner, find_o5_harness_dir
+from apply_config import build_config, read_system_volume as apply_read_sys_vol
+from o5_runner import O5Runner, find_o5_harness_dir, read_system_volume as runner_read_sys_vol
 from server_client import DeviceServerClient
 from state import MokuState
 
@@ -114,6 +114,62 @@ class TestO5Runner(unittest.TestCase):
             (good / "o5-harness-rs").chmod(0o755)
             found = find_o5_harness_dir([bad, good])
             self.assertEqual(found, good)
+
+    def test_read_system_volume_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg1 = root / "configs1"
+            cfg1.write_text("maix_audio_output_volume=76\nmaix_volume_speaker_volume=77\n", encoding="utf-8")
+            self.assertEqual(apply_read_sys_vol(cfg1), 76)
+            self.assertEqual(runner_read_sys_vol(cfg1), 76)
+
+            cfg2 = root / "configs2"
+            cfg2.write_text("maix_volume_speaker_volume=88\n", encoding="utf-8")
+            self.assertEqual(apply_read_sys_vol(cfg2), 88)
+
+            cfg3 = root / "configs3"
+            cfg3.write_text("maix_audio_output_volume=150\n", encoding="utf-8")
+            self.assertEqual(apply_read_sys_vol(cfg3), 100)
+
+            self.assertEqual(apply_read_sys_vol(root / "missing", fallback=65), 65)
+
+    def test_start_syncs_default_config_volume_but_preserves_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sys_cfg = root / "boot_configs"
+            sys_cfg.write_text("maix_audio_output_volume=76\n", encoding="utf-8")
+
+            default_cfg = root / "default.json"
+            default_cfg.write_text(json.dumps({"audio": {"outputVolume": 14}}), encoding="utf-8")
+
+            override_cfg = root / "silent.json"
+            override_cfg.write_text(json.dumps({"audio": {"outputVolume": 0}}), encoding="utf-8")
+
+            mock_script = root / "mock_o5_vol.py"
+            mock_script.write_text("import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nwhile True: time.sleep(0.1)\n", encoding="utf-8")
+
+            state = MokuState(data_dir=root / "state")
+            runner = O5Runner(
+                state=state,
+                default_config=default_cfg,
+                default_log=root / "o5.log",
+                command_override=[sys.executable, str(mock_script)],
+                follow_system_volume=True,
+                system_configs_path=sys_cfg,
+            )
+            self.assertEqual(runner.status()["system_volume"], 76)
+
+            # Explicit override keeps outputVolume=0 untouched
+            res1 = runner.start(mode="audio", config_path=override_cfg)
+            self.assertTrue(res1["ok"])
+            runner.stop()
+            self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
+
+            # Default launch syncs outputVolume to system volume (76)
+            res2 = runner.start(mode="audio")
+            self.assertTrue(res2["ok"])
+            runner.stop()
+            self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 76)
 
     def test_start_ready_transition_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

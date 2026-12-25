@@ -10,7 +10,7 @@ REMOTE_CFG_DIR="/root/.config/moku_english"
 
 SERVER_URL=""
 AUTH_TOKEN=""
-VOLUME="14"
+VOLUME="auto"
 REBUILD=0
 LAUNCH=0
 
@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild) REBUILD=1; shift ;;
     --launch) LAUNCH=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--server-url URL] [--auth-token TOKEN] [--volume 0-100] [--rebuild] [--launch]"
+      echo "Usage: $0 [--server-url URL] [--auth-token TOKEN] [--volume auto|0-100] [--rebuild] [--launch]"
       echo "Env:   MOKU_DEVICE_HOST=root@192.168.12.190"
       exit 0
       ;;

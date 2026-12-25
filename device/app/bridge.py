@@ -95,6 +95,12 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
             if path == "/health":
                 snap = state.snapshot()
                 o5_running = bool(o5_runner.is_running()) if o5_runner is not None else False
+                sys_vol = None
+                if o5_runner is not None and hasattr(o5_runner, "status"):
+                    try:
+                        sys_vol = o5_runner.status().get("system_volume")
+                    except Exception:
+                        sys_vol = None
                 self._send_json(
                     200,
                     {
@@ -105,6 +111,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                         "session_mode": snap["session_mode"],
                         "session_phase": snap["session_phase"],
                         "o5_running": o5_running,
+                        "system_volume": sys_vol,
                         "fps": snap["fps"],
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],

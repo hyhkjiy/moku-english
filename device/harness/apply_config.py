@@ -18,6 +18,28 @@ DEFAULT_OUT = Path("/root/.config/moku_english/o5_moku_config.json")
 DEFAULT_LOG = "/root/.config/moku_english/o5_harness.log"
 DEFAULT_PROMPT = SCRIPT_DIR / "task_prompt.txt"
 DEFAULT_TOOLS = SCRIPT_DIR / "tools.template.json"
+DEFAULT_SYSTEM_CONFIGS = Path("/boot/configs")
+
+
+def read_system_volume(configs_path: Path = DEFAULT_SYSTEM_CONFIGS, fallback: int = 65) -> int:
+    """Read MaixCAM2 system speaker volume (0..100) from /boot/configs."""
+    try:
+        if not configs_path.is_file():
+            return fallback
+        values: dict[str, str] = {}
+        for line in configs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            values[k.strip()] = v.strip()
+        for key in ("maix_audio_output_volume", "maix_volume_speaker_volume"):
+            raw = values.get(key)
+            if raw is not None and raw != "":
+                return max(0, min(100, int(round(float(raw)))))
+    except Exception:
+        pass
+    return fallback
 
 
 def _o5_running() -> bool:
@@ -105,7 +127,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--prompt", type=Path, default=DEFAULT_PROMPT)
     parser.add_argument("--tools", type=Path, default=DEFAULT_TOOLS)
-    parser.add_argument("--volume", type=int, default=14)
+    parser.add_argument("--volume", default="auto", help="Speaker volume: 'auto' (follow /boot/configs) or 0-100")
     parser.add_argument("--mode", choices=("audio", "omni"), default="audio")
     parser.add_argument("--bridge-url", default="http://127.0.0.1:18790")
     parser.add_argument("--log-file", default=DEFAULT_LOG)
@@ -129,6 +151,16 @@ def main() -> int:
         except Exception as exc:
             print(f"[WARN] Could not parse inherit config {args.inherit}: {exc}", file=sys.stderr)
 
+    vol_arg = str(args.volume or "auto").strip().lower()
+    if vol_arg == "auto":
+        resolved_volume = read_system_volume()
+    else:
+        try:
+            resolved_volume = max(0, min(100, int(vol_arg)))
+        except ValueError:
+            print(f"[ERROR] Invalid --volume value: {args.volume!r} (use 'auto' or 0-100)", file=sys.stderr)
+            return 1
+
     prompt_text = args.prompt.read_text(encoding="utf-8")
     tools_list = json.loads(args.tools.read_text(encoding="utf-8"))
     merged = build_config(
@@ -136,7 +168,7 @@ def main() -> int:
         task_prompt=prompt_text,
         tools=tools_list,
         inherit_cfg=inherit_cfg,
-        volume=args.volume,
+        volume=resolved_volume,
         mode=args.mode,
         bridge_url=args.bridge_url,
         log_file=args.log_file,

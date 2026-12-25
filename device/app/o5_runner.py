@@ -2,6 +2,7 @@
 """Lifecycle manager for o5-harness-rs --headless coexisting with MaixPy GUI."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -22,6 +23,27 @@ READY_MARKERS = (
     "unit_001",
     "aec ready",
 )
+
+
+def read_system_volume(configs_path: Path = Path("/boot/configs"), fallback: int = 65) -> int:
+    """Read MaixCAM2 system speaker volume (0..100) from /boot/configs."""
+    try:
+        if not configs_path.is_file():
+            return fallback
+        values: dict[str, str] = {}
+        for line in configs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            values[k.strip()] = v.strip()
+        for key in ("maix_audio_output_volume", "maix_volume_speaker_volume"):
+            raw = values.get(key)
+            if raw is not None and raw != "":
+                return max(0, min(100, int(round(float(raw)))))
+    except Exception:
+        pass
+    return fallback
 
 
 def find_o5_harness_dir(candidates: list[Path] | None = None) -> Path | None:
@@ -69,6 +91,8 @@ class O5Runner:
         harness_dir: Path | None = None,
         command_override: list[str] | None = None,
         almost_ready_s: float = 6.0,
+        follow_system_volume: bool = True,
+        system_configs_path: Path | None = None,
     ) -> None:
         self.state = state
         self.default_config = Path(default_config or "/root/.config/moku_english/o5_moku_config.json")
@@ -76,6 +100,8 @@ class O5Runner:
         self.harness_dir = harness_dir
         self._command_override = command_override
         self.almost_ready_s = float(almost_ready_s)
+        self.follow_system_volume = bool(follow_system_volume)
+        self.system_configs_path = Path(system_configs_path or "/boot/configs")
 
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
@@ -99,7 +125,27 @@ class O5Runner:
                 "pid": pid,
                 "mode": self._active_mode if running else "",
                 "log_file": str(self._active_log),
+                "system_volume": read_system_volume(self.system_configs_path, fallback=65),
             }
+
+    def _sync_config_volume(self, cfg_path: Path) -> int | None:
+        if not cfg_path.is_file():
+            return None
+        try:
+            sys_vol = read_system_volume(self.system_configs_path, fallback=65)
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            audio_sec = data.setdefault("audio", {})
+            if audio_sec.get("outputVolume") != sys_vol:
+                audio_sec["outputVolume"] = sys_vol
+                tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, cfg_path)
+            return sys_vol
+        except Exception:
+            return None
 
     def _read_combined_tail(self, log_path: Path, stderr_path: Path, max_bytes: int = 65536) -> str:
         parts: list[str] = []
@@ -167,6 +213,9 @@ class O5Runner:
         cfg = Path(config_path) if config_path else self.default_config
         log = Path(log_path) if log_path else self.default_log
         stderr_log = log.with_name("o5_stderr.log")
+
+        if config_path is None and self.follow_system_volume and cfg.is_file():
+            self._sync_config_volume(cfg)
 
         if self._command_override is not None:
             cmd = [*self._command_override, "--headless", "--mode", clean_mode, "--config", str(cfg), "--log-file", str(log)]
