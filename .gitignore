@@ -1,12 +1,21 @@
 # Secrets & local config
 .env
+.env.*
+!.env.example
 *.local.json
 o5_config.json
+o5_moku_config.json
+device_config.json
+binding.json
 
 # Runtime & generated data
 *.sqlite3
 *.sqlite3-journal
 *.sqlite3-wal
+*.sqlite3-shm
+*.db
+outbox.jsonl
+*.log
 *.wav
 *.pcm
 vault/
@@ -22,6 +31,8 @@ __pycache__/
 # Compiled native render libs
 *.so
 *.dylib
+*.o
+*.a
 
 # OS / editors
 .DS_Store
