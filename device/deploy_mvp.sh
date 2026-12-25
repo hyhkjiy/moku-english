@@ -55,12 +55,15 @@ else
   echo "[1/4] Using existing frames & icon (pass --rebuild to regenerate)."
 fi
 
-echo "[2/4] Uploading app + harness suite to ${DEVICE}:${REMOTE_DIR} ..."
-COPYFILE_DISABLE=1 tar -C "${APP_SRC}" -cf - app.yaml icon.png main.py state.py bridge.py server_client.py o5_runner.py frames \
-  | ssh "${DEVICE}" "mkdir -p '${REMOTE_DIR}/harness' && rm -rf '${REMOTE_DIR}/frames' && tar --warning=no-unknown-keyword -C '${REMOTE_DIR}' -xf - && chmod +x '${REMOTE_DIR}/main.py'"
+echo "[2/4] Uploading app + 3D engine + harness suite to ${DEVICE}:${REMOTE_DIR} ..."
+COPYFILE_DISABLE=1 tar -C "${APP_SRC}" -cf - app.yaml icon.png main.py state.py bridge.py server_client.py o5_runner.py moku3d_view.py moku3d/moku_rig.h moku3d/moku3d_engine.cpp frames \
+  | ssh "${DEVICE}" "mkdir -p '${REMOTE_DIR}/harness' '${REMOTE_DIR}/moku3d' && rm -rf '${REMOTE_DIR}/frames' && tar --warning=no-unknown-keyword -C '${REMOTE_DIR}' -xf - && chmod +x '${REMOTE_DIR}/main.py'"
 
 COPYFILE_DISABLE=1 tar -C "${HARNESS_SRC}" -cf - task_prompt.txt tools.template.json apply_config.py \
   | ssh "${DEVICE}" "tar --warning=no-unknown-keyword -C '${REMOTE_DIR}/harness' -xf - && chmod +x '${REMOTE_DIR}/harness/apply_config.py'"
+
+echo "[2.5/4] Compiling native libmoku3d.so on ${DEVICE} ..."
+ssh "${DEVICE}" "g++ -O3 -std=c++17 -shared -fPIC '${REMOTE_DIR}/moku3d/moku3d_engine.cpp' -o '${REMOTE_DIR}/moku3d/libmoku3d.so' -lm && ls -lh '${REMOTE_DIR}/moku3d/libmoku3d.so'"
 
 echo "[3/4] Writing device config & merging O5 Harness config (server=${SERVER_URL}, volume=${VOLUME}) ..."
 ssh "${DEVICE}" "SERVER_URL='${SERVER_URL}' AUTH_TOKEN='${AUTH_TOKEN}' VOLUME='${VOLUME}' REMOTE_DIR='${REMOTE_DIR}' REMOTE_CFG_DIR='${REMOTE_CFG_DIR}' bash -s" <<'EOF'

@@ -19,6 +19,10 @@ __pycache__/
 .venv/
 .pytest_cache/
 
+# Compiled native render libs
+*.so
+*.dylib
+
 # OS / editors
 .DS_Store
 .vscode/

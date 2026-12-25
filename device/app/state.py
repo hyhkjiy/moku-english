@@ -182,6 +182,9 @@ class MokuState:
         self._speed = "normal"
         self._controls_open = False
         self._speed_dirty_in_session = False
+        self._voice_level = 0.0
+        self._renderer = "frames"
+        self._poke_seq = 0
 
         self._load_persisted()
         if initial_volume is not None:
@@ -682,6 +685,20 @@ class MokuState:
         with self._lock:
             self._fps = round(max(0.0, float(fps)), 2)
 
+    def set_voice_level(self, level: float) -> None:
+        v = max(0.0, min(1.0, float(level)))
+        with self._lock:
+            self._voice_level = v
+
+    def set_renderer(self, name: str) -> None:
+        with self._lock:
+            self._renderer = str(name or "frames")
+
+    def trigger_poke(self) -> dict[str, Any]:
+        with self._lock:
+            self._poke_seq += 1
+            return {"ok": True, "poke_seq": self._poke_seq}
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             cards = self._build_cards_locked()
@@ -719,4 +736,7 @@ class MokuState:
                 "speed_label": SPEED_LABELS.get(self._speed, "正常"),
                 "controls_open": self._controls_open,
                 "speed_dirty_in_session": self._speed_dirty_in_session,
+                "voice_level": round(self._voice_level, 2),
+                "renderer": self._renderer,
+                "poke_seq": self._poke_seq,
             }

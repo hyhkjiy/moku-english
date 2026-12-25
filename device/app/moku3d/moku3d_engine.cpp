@@ -1,0 +1,423 @@
+// Native C++ 3D Liquid Moku soft renderer for MaixCAM2 (warm-paper #FAF6EE studio look).
+// Zero per-frame heap allocations; ported from StickS3Moku3D (10-part voxel rig + curved cheek decals).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "moku_rig.h"
+
+namespace {
+
+constexpr int MAX_W = 360;
+constexpr int MAX_H = 300;
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr float kDegToRad = 0.01745329251994329577f;
+
+// Warm-paper palette (#FAF6EE)
+constexpr uint8_t kBgR = 250, kBgG = 246, kBgB = 238;
+constexpr uint8_t kShadOuterR = 232, kShadOuterG = 224, kShadOuterB = 208;
+constexpr uint8_t kShadCoreR  = 216, kShadCoreG  = 206, kShadCoreB  = 190;
+constexpr uint8_t kRimR = 24, kRimG = 25, kRimB = 28; // #18191C deep matte ink
+
+// Static framebuffers (zero heap allocs per frame)
+int32_t gDepth[MAX_W * MAX_H];
+uint8_t gBodyMask[MAX_W * MAX_H];
+uint8_t gSolidMask[MAX_W * MAX_H];
+
+// Spring-damper jelly state
+float gSquash = 1.0f;
+float gSpring = 0.0f;
+
+// Bayer 4x4 ordered dither for soft shadow edges
+constexpr uint8_t kBayer4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5,
+};
+
+inline uint8_t clamp_u8(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+inline void unpack_rgb565(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
+    r = static_cast<uint8_t>(((c >> 11) & 31) * 255 / 31);
+    g = static_cast<uint8_t>(((c >> 5) & 63) * 255 / 63);
+    b = static_cast<uint8_t>((c & 31) * 255 / 31);
+}
+
+inline void put_px(uint8_t* out, int idx, uint8_t r, uint8_t g, uint8_t b) {
+    const int o = idx * 3;
+    out[o] = r;
+    out[o + 1] = g;
+    out[o + 2] = b;
+}
+
+}  // namespace
+
+extern "C" {
+
+struct Moku3DParams {
+    int state;           // 0=Idle,1=Happy,2=Listening,3=Working,4=Angry,5=Dizzy,6=Sleepy,7=Sleeping,8=Waking
+    int mood_fx;         // 0=none, 1=confetti(cheer/thanks), 2=blush(blush/hug), 3=bow(thanks)
+    float time_s;        // monotonic seconds
+    float state_age_s;   // seconds in current state
+    float dt_s;          // clamped 0.001..0.06
+    float yaw;           // radians (360 deg supported)
+    float pitch;         // radians
+    float shear;         // horizontal jelly shear (-6..+6)
+    float voice_level;   // 0..1 audio energy
+    float poke_impulse;  // one-shot spring velocity impulse (e.g. -3.8 on tap)
+};
+
+void moku3d_reset() {
+    gSquash = 1.0f;
+    gSpring = 0.0f;
+}
+
+void moku3d_render_rgb888(uint8_t* out_rgb, int width, int height, const Moku3DParams* p) {
+    if (!out_rgb || !p || width <= 0 || height <= 0) {
+        return;
+    }
+    if (width > MAX_W) width = MAX_W;
+    if (height > MAX_H) height = MAX_H;
+
+    const int nPix = width * height;
+    const int rawState = (p->state >= 0 && p->state < static_cast<int>(MokuState::Count)) ? p->state : 0;
+    const MokuState petState = static_cast<MokuState>(rawState);
+    const int moodFx = p->mood_fx;
+    const bool asleep = (petState == MokuState::Sleeping);
+    const float age = std::max(0.0f, p->state_age_s);
+    const float t = p->time_s;
+    const float dt = std::max(0.001f, std::min(0.06f, p->dt_s));
+    const float voice = std::max(0.0f, std::min(1.0f, p->voice_level));
+
+    // Apply one-shot poke impulse
+    if (p->poke_impulse != 0.0f) {
+        gSpring += p->poke_impulse;
+    }
+
+    // Two-stage hop in Happy + gentle breath + subtle voice bounce
+    const float hop = (petState == MokuState::Happy) ? (std::fabs(std::sin(age * 4.33f)) * 7.8f) : 0.0f;
+    const float voiceBounce = (petState == MokuState::Listening) ? (voice * 0.045f * std::sin(t * 14.0f)) : 0.0f;
+    const float breathTarget = asleep ? 0.42f : (1.0f + 0.036f * std::sin(t * 3.8f) + hop * 0.012f + voiceBounce);
+    gSpring += ((breathTarget - gSquash) * 92.0f - gSpring * 12.5f) * dt;
+    gSquash = std::max(0.32f, std::min(1.42f, gSquash + gSpring * dt));
+    const float spread = 1.0f / std::sqrt(gSquash);
+
+    // Subtle bow nod for mood_fx == 3 (thanks)
+    float bowPitch = 0.0f;
+    if (moodFx == 3) {
+        const float bp = std::min(1.0f, age / 1.4f);
+        bowPitch = 0.34f * std::sin(bp * kPi);
+    }
+
+    const float yaw = p->yaw;
+    const float pitch = p->pitch + bowPitch;
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    const float lift = std::cos(pitch), tilt = std::sin(pitch);
+
+    const float scale = std::min(static_cast<float>(width) / 76.0f, static_cast<float>(height) / 65.0f);
+    const float cx = width * 0.50f;
+    const float cy = height * 0.85f;
+    const float shear = std::max(-7.0f, std::min(7.0f, p->shear));
+
+    // Clear buffers to warm paper #FAF6EE
+    for (int i = 0; i < nPix; ++i) {
+        put_px(out_rgb, i, kBgR, kBgG, kBgB);
+        gDepth[i] = INT32_MIN;
+        gBodyMask[i] = 0;
+        gSolidMask[i] = 0;
+    }
+
+    // Soft elliptical Bayer-dithered contact shadow under Moku's feet
+    {
+        const float airScale = std::max(0.45f, 1.0f - hop * 0.045f);
+        const float rx = (15.5f * spread * airScale) * scale;
+        const float ry = (4.6f * spread * airScale) * scale;
+        const float scx = cx + shear * 0.4f;
+        const float scy = cy + 2.5f;
+        const int x0 = std::max(0, static_cast<int>(std::floor(scx - rx)));
+        const int x1 = std::min(width - 1, static_cast<int>(std::ceil(scx + rx)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(scy - ry)));
+        const int y1 = std::min(height - 1, static_cast<int>(std::ceil(scy + ry)));
+        for (int y = y0; y <= y1; ++y) {
+            const float dy = (y - scy) / std::max(1.0f, ry);
+            for (int x = x0; x <= x1; ++x) {
+                const float dx = (x - scx) / std::max(1.0f, rx);
+                const float dist2 = dx * dx + dy * dy;
+                if (dist2 > 1.0f) continue;
+                const uint8_t bayer = kBayer4[((y & 3) << 2) | (x & 3)];
+                const int idx = y * width + x;
+                if (dist2 < 0.44f && bayer < 14) {
+                    put_px(out_rgb, idx, kShadCoreR, kShadCoreG, kShadCoreB);
+                } else if (dist2 < 0.78f && bayer < 11) {
+                    put_px(out_rgb, idx, kShadOuterR, kShadOuterG, kShadOuterB);
+                } else if (bayer < 6) {
+                    put_px(out_rgb, idx, kShadOuterR, kShadOuterG, kShadOuterB);
+                }
+            }
+        }
+    }
+
+    bool drawingBody = false;
+    bool markOutline = true;
+
+    auto project = [&](float x, float y, float z, uint8_t r, uint8_t g, uint8_t b, bool face, int radius) {
+        const float h = z / 32.0f;
+        x = x * spread + shear * h * h;
+        y *= spread;
+        z = z * gSquash + hop;
+        const float front = s * x + c * y;
+        const int px = static_cast<int>(std::lround(cx + scale * (c * x - s * y)));
+        const int py = static_cast<int>(std::lround(cy + scale * (front * tilt - z * lift)));
+        if (px < radius || px >= width - radius || py < radius || py >= height - radius) {
+            return;
+        }
+        const int32_t depth = static_cast<int32_t>(std::lround((front * lift + z * tilt) * 96.0f));
+        const int r2 = radius * radius + (radius >= 2 ? 1 : 0);
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                const int d2 = dx * dx + dy * dy;
+                if (d2 > r2) continue;
+                const int i = (py + dy) * width + (px + dx);
+                if (face) {
+                    if (gBodyMask[i]) {
+                        put_px(out_rgb, i, r, g, b);
+                    }
+                } else {
+                    const int32_t dz = depth - d2 * 6;
+                    if (dz > gDepth[i]) {
+                        put_px(out_rgb, i, r, g, b);
+                        gDepth[i] = dz;
+                        gBodyMask[i] = drawingBody ? 1 : 0;
+                        if (markOutline) {
+                            gSolidMask[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Draw 10-part voxel rig
+    constexpr size_t kVoxelCount = sizeof(voxels) / sizeof(Voxel);
+    for (size_t vi = 0; vi < kVoxelCount; ++vi) {
+        const auto& v = voxels[vi];
+        const Part part = v.part;
+        drawingBody = (part == Part::Body);
+        if (asleep && part > Part::EarR) continue;
+        if (part == Part::FlameBlue && petState == MokuState::Angry) continue;
+        if (part == Part::FlameAngry && petState != MokuState::Angry) continue;
+        if (part == Part::HoloKbd && petState != MokuState::Working) continue;
+
+        float x = v.x - 18.5f;
+        float y = v.y - 18.5f;
+        float z = v.z;
+
+        // Articulated parts
+        bool isStretchedEar = false;
+        if (part == Part::EarR && petState == MokuState::Listening) {
+            const float earLift = 0.85f + voice * 0.35f;
+            if (z > 33.4f) {
+                isStretchedEar = true;
+                z += (z - 33.4f) * earLift;
+            }
+        }
+        if (part == Part::HandL || part == Part::HandR) {
+            if (petState == MokuState::Working) {
+                y += 5.4f;
+                z -= 5.4f + std::sin(t * 18.0f + (part == Part::HandL ? kPi : 0.0f));
+            } else if (petState == MokuState::Happy || petState == MokuState::Waking) {
+                z += (moodFx == 2) ? 3.5f : 9.5f;
+            } else if (petState == MokuState::Sleepy && part == Part::HandL) {
+                z += 6.4f + 0.8f * std::sin(t * 7.0f);
+            }
+        }
+        if (part == Part::FlameBlue || part == Part::FlameAngry) {
+            const float flameSway = std::sin(t * (petState == MokuState::Angry ? 16.0f : 6.0f));
+            x += flameSway * std::max(0.0f, z - 34.0f) * 0.16f;
+        }
+        if (part == Part::HoloKbd) {
+            z -= (v.y - 36.5f) * 0.55f;
+        }
+
+        const float light = ((c * v.nx - s * v.ny) * -0.50f + (s * v.nx + c * v.ny) * 0.48f + v.nz * 0.72f) / 127.0f;
+        const bool isEmissive = (part >= Part::FlameBlue);
+        const float shade = isEmissive ? 1.12f : (1.03f + 0.16f * light);
+
+        uint8_t r = clamp_u8(static_cast<int>(v.r * shade));
+        uint8_t g = clamp_u8(static_cast<int>(v.g * shade));
+        uint8_t b = clamp_u8(static_cast<int>(v.b * shade));
+
+        // Fiery crimson-orange angry flame on warm paper
+        if (part == Part::FlameAngry && v.b > v.r) {
+            r = 236; g = 88; b = 56;
+        }
+
+        // Warm-paper matte boost for charcoal body so it reads cleanly against #FAF6EE
+        if (part == Part::Body || part == Part::EarL || part == Part::EarR ||
+            part == Part::HandL || part == Part::HandR || part == Part::FootL || part == Part::FootR) {
+            r = clamp_u8(static_cast<int>(r) + 10);
+            g = clamp_u8(static_cast<int>(g) + 9);
+            b = clamp_u8(static_cast<int>(b) + 7);
+        }
+
+        markOutline = (part != Part::HoloKbd);
+        const int radius = (part == Part::HoloKbd) ? 2 : 3;
+        project(x, y, z, r, g, b, false, radius);
+        if (isStretchedEar) {
+            project(x, y, z - 1.2f, r, g, b, false, radius);
+        }
+    }
+
+    // Draw curved-cheek face decals
+    drawingBody = false;
+    markOutline = false;
+    if (c > -0.60f) {
+        const int tMs = static_cast<int>(std::fmod(std::max(0.0f, t) * 1000.0f, 3600.0f));
+        const bool canBlink = (petState == MokuState::Idle || petState == MokuState::Listening ||
+                               petState == MokuState::Working || petState == MokuState::Happy);
+        const bool blink = canBlink && (tMs < 110);
+        const size_t faceIdx = blink ? static_cast<size_t>(MokuState::Count) : static_cast<size_t>(petState);
+        const auto& f = faces[faceIdx];
+
+        constexpr int columns = 22 * faceSamples;
+        float cheekX[columns];
+        float cheekY[columns];
+        bool visible[columns];
+        for (int u = 0; u < columns; ++u) {
+            const float angle = (u - (columns - 1) * 0.5f) * 0.92f / (faceSamples * 12.4f);
+            const float sn = std::sin(angle);
+            const float cs = std::cos(angle);
+            visible[u] = (c * cs + s * sn > 0.10f);
+            cheekX[u] = 12.4f * sn;
+            cheekY[u] = 12.4f * cs - 1.5f;
+        }
+        for (unsigned i = 0; i < f.count; ++i) {
+            const auto& tx = f.pixels[i];
+            if (tx.u >= columns || !visible[tx.u]) continue;
+            const float z = (asleep ? 27.0f : 31.0f) -
+                            ((tx.v + 0.5f) / faceSamples - 0.5f) * (asleep ? 0.50f : 0.95f) / gSquash;
+            uint8_t r, g, b;
+            unpack_rgb565(tx.color, r, g, b);
+            project(cheekX[tx.u], cheekY[tx.u], z, r, g, b, true, 1);
+        }
+
+        // Cute warm-coral blush spots on cheeks (blush / hug)
+        if (moodFx == 2 && c > 0.08f && !asleep) {
+            const float blushAngles[2] = { -0.60f, 0.60f };
+            for (int bi = 0; bi < 2; ++bi) {
+                const float ba = blushAngles[bi];
+                if (c * std::cos(ba) + s * std::sin(ba) > 0.18f) {
+                    for (int bo = -1; bo <= 1; ++bo) {
+                        const float ba2 = ba + bo * 0.08f;
+                        const float bx = 12.45f * std::sin(ba2);
+                        const float by = 12.45f * std::cos(ba2) - 1.5f;
+                        project(bx, by, 23.6f, 240, 126, 118, true, 3);
+                    }
+                }
+            }
+        }
+    }
+
+    // Crisp deep-ink silhouette outline (#18191C) around solid body/parts
+    for (int y = 1; y < height - 1; ++y) {
+        const int row = y * width;
+        for (int x = 1; x < width - 1; ++x) {
+            const int i = row + x;
+            if (gSolidMask[i]) continue;
+            if (gSolidMask[i - 1] || gSolidMask[i + 1] || gSolidMask[i - width] || gSolidMask[i + width]) {
+                put_px(out_rgb, i, kRimR, kRimG, kRimB);
+            }
+        }
+    }
+
+    // 3D ambient FX tuned for high contrast on warm paper #FAF6EE
+    markOutline = false;
+    if (petState == MokuState::Listening) {
+        for (int wave = 0; wave < 2; ++wave) {
+            const float phase = std::fmod(t * 2.1f + wave * 0.5f, 1.0f);
+            const float radius = 4.2f + phase * (5.2f + voice * 4.4f);
+            const bool isOuter = (phase > 0.55f);
+            const uint8_t wr = isOuter ? 88 : 26;
+            const uint8_t wg = isOuter ? 186 : 162;
+            const uint8_t wb = isOuter ? 214 : 198;
+            for (int deg = -38; deg <= 38; deg += 4) {
+                const float a = deg * kDegToRad;
+                project(11.6f + radius * std::cos(a), 1.0f, 33.0f + radius * std::sin(a), wr, wg, wb, false, 2);
+            }
+        }
+    } else if (petState == MokuState::Dizzy) {
+        for (int n = 0; n < 28; ++n) {
+            const float a = n * kTwoPi / 28.0f + age * 2.2f;
+            const bool star = (n % 9 == 0);
+            project(
+                9.8f * std::cos(a),
+                9.8f * std::sin(a),
+                29.0f + 1.9f * std::sin(a + 0.6f),
+                star ? 226 : 36,
+                star ? 98 : 158,
+                star ? 54 : 194,
+                false,
+                star ? 3 : 2
+            );
+        }
+    } else if (asleep) {
+        const float phase = std::fmod(age * 0.42f, 1.0f);
+        static constexpr int kGlyphZ[4] = { 7, 1, 2, 7 };
+        for (int gy = 0; gy < 4; ++gy) {
+            for (int gx = 0; gx < 3; ++gx) {
+                if (kGlyphZ[gy] & (4 >> gx)) {
+                    project(
+                        (13.0f + 2.4f * std::sin(phase * kTwoPi) + gx * 1.45f) / spread,
+                        2.0f / spread,
+                        (14.0f + phase * 16.0f - gy * 1.45f) / gSquash,
+                        42, 146, 184,
+                        false,
+                        2
+                    );
+                }
+            }
+        }
+    } else if (petState == MokuState::Angry) {
+        const float pPhase = std::min(1.0f, age / 1.35f);
+        for (int n = 0; n < 6; ++n) {
+            const float a = n * kTwoPi / 6.0f + 0.3f;
+            const float r = 11.5f + 11.0f * std::sin(pPhase * kPi);
+            project(
+                r * std::cos(a),
+                r * std::sin(a),
+                12.0f + 15.0f * std::sin(pPhase * kPi),
+                (n & 1) ? 218 : 34,
+                (n & 1) ? 76 : 38,
+                (n & 1) ? 54 : 46,
+                false,
+                3
+            );
+        }
+    }
+
+    // Celebratory 3D confetti sparkles for cheer / thanks (mood_fx == 1)
+    if (moodFx == 1) {
+        static constexpr uint8_t kConfetti[4][3] = {
+            { 226,  98,  54 },  // flame orange
+            {  54, 148, 102 },  // sage green
+            {  42, 158, 198 },  // teal cyan
+            { 234, 178,  52 },  // warm gold
+        };
+        for (int k = 0; k < 10; ++k) {
+            const float phase = std::fmod(t * 0.95f + k * 0.1f, 1.0f);
+            const float a = k * (kTwoPi / 10.0f) + t * 1.4f;
+            const float rad = 16.0f + 4.5f * std::sin(phase * kPi);
+            const float z = 12.0f + phase * 28.0f;
+            const auto* col = kConfetti[k & 3];
+            project(rad * std::cos(a), rad * std::sin(a), z, col[0], col[1], col[2], false, 3);
+        }
+    }
+}
+
+}  // extern "C"

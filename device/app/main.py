@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge import MokuBridgeServer
+from moku3d_view import Moku3DController
 from o5_runner import O5Runner, read_system_volume
 from server_client import DeviceServerClient
 from state import MokuState, SPEED_DESCS, SPEED_LABELS, SPEED_TAGS, VALID_MOODS
@@ -29,6 +30,11 @@ W, H = 640, 480
 SPRITE_SIZE = 260
 SPRITE_X = (W - SPRITE_SIZE) // 2  # 190
 SPRITE_Y = 46
+
+STAGE_W, STAGE_H = 300, 260
+STAGE_X = (W - STAGE_W) // 2  # 170
+STAGE_Y = 46
+RECT_STAGE = (120, 46, 400, 266)
 
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 BUSY_FILE = Path("/maixapp/modelbest/run/busy")
@@ -296,7 +302,15 @@ class MokuDeviceApp:
             default_log=DEFAULT_DATA_DIR / "o5_harness.log",
         )
         self.bridge = MokuBridgeServer(self.state, o5_runner=self.o5_runner, quiet=True)
-        self.frames = FrameCache(FRAMES_DIR, image, max_moods=4)
+        self.moku3d = Moku3DController(STAGE_W, STAGE_H)
+        if self.moku3d.available:
+            self.frames = None
+            self.state.set_renderer("moku3d")
+            print(f"[moku] 3D liquid engine ready ({STAGE_W}x{STAGE_H})", flush=True)
+        else:
+            self.frames = FrameCache(FRAMES_DIR, image, max_moods=4)
+            self.state.set_renderer("frames")
+            print("[moku] fallback to PNG FrameCache", flush=True)
 
         self.disp = display.Display(W, H, image.Format.FMT_RGB888)
         self.ts = touchscreen.TouchScreen()
@@ -306,6 +320,10 @@ class MokuDeviceApp:
         self._was_pressed = False
         self._press_pos = (0, 0)
         self._pressed_btn: str | None = None
+        self._stage_touch = False
+        self._stage_moved = 0.0
+        self._stage_last = (0, 0)
+        self._last_poke_seq = 0
 
         self._cur_mood = ""
         self._frame_idx = 0
@@ -354,7 +372,7 @@ class MokuDeviceApp:
             return "audio"
         if in_rect(x, y, RECT_BTN_OMNI):
             return "omni"
-        if in_rect(x, y, RECT_BTN_CARD) or in_rect(x, y, RECT_SPRITE) or in_rect(x, y, RECT_BUBBLE):
+        if in_rect(x, y, RECT_BTN_CARD) or in_rect(x, y, RECT_BUBBLE):
             return "open_card"
         return None
 
@@ -447,6 +465,21 @@ class MokuDeviceApp:
         spd_lbl = snap.get("speed_label") or "正常"
         return f"{vol_txt} · {spd_lbl}"
 
+    def _draw_moku_stage(self, snap: dict[str, Any], now: float) -> None:
+        if self.moku3d.available:
+            stage_img = self.moku3d.render_maix_image(
+                self.image,
+                snap,
+                now=now,
+                voice_level=float(snap.get("voice_level") or 0.0),
+            )
+            if stage_img is not None:
+                self.canvas.draw_image(STAGE_X, STAGE_Y, stage_img)
+                return
+        if self.frames is not None:
+            sprite = self._advance_sprite(snap["mood"], now)
+            self.canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+
     def _render_desk(self, snap: dict[str, Any], now: float) -> None:
         c = self.c
         canvas = self.canvas
@@ -467,9 +500,8 @@ class MokuDeviceApp:
         exit_fill = c["charcoal_press"] if self._pressed_btn == "exit" else c["surface"]
         self._draw_button(RECT_EXIT, "退出", exit_fill, c["danger"], border=c["border"], scale=0.56)
 
-        # Sprite
-        sprite = self._advance_sprite(mood, now)
-        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+        # 3D Liquid Moku (or fallback PNG sprite)
+        self._draw_moku_stage(snap, now)
 
         # Phrase bubble
         self._draw_bubble(snap["phrase"] or "")
@@ -503,15 +535,14 @@ class MokuDeviceApp:
         pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
         self._draw_button(RECT_CTRL_PILL_SESSION, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
 
-        # Sprite
-        sprite = self._advance_sprite(snap["mood"], now)
-        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+        # 3D Liquid Moku (or fallback PNG sprite)
+        self._draw_moku_stage(snap, now)
 
         # Live bubble
         self._draw_bubble(snap["phrase"] or "")
 
         # Bottom hint + prominent Stop button
-        hint = "说话即可打断 · 点右上调音量" if phase == "active" else "正在连接 MiniCPM-o 5..."
+        hint = "拖转/戳戳 Moku · 点右上调音量" if phase == "active" else "正在连接 MiniCPM-o 5..."
         canvas.draw_string(28, 420, hint, c["muted"], scale=0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
@@ -667,7 +698,7 @@ class MokuDeviceApp:
         if self.server_client.configured:
             threading.Thread(target=self.state.sync_from_server, name="moku-sync", daemon=True).start()
 
-        target_dt = 0.068  # ~14.7 FPS ceiling
+        target_dt = 0.040  # ~25 FPS ceiling for smooth 3D liquid Moku
         fps_win_start = time.monotonic()
         fps_win_frames = 0
 
@@ -678,17 +709,53 @@ class MokuDeviceApp:
 
                 x, y, pressed = self.ts.read()
                 snap_cur = self.state.snapshot()
+                cur_poke_seq = int(snap_cur.get("poke_seq") or 0)
+                if cur_poke_seq != self._last_poke_seq:
+                    self._last_poke_seq = cur_poke_seq
+                    self.moku3d.on_poke(t0)
+
+                mode_cur = snap_cur["mode"]
+                ctrl_open = bool(snap_cur.get("controls_open", False))
+                on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
+
                 if pressed:
                     if not self._was_pressed:
                         self._was_pressed = True
-                        self._pressed_btn = self._hit_button(x, y, snap_cur["mode"], snap_cur.get("controls_open", False))
-                    self._press_pos = (x, y)
+                        self._press_pos = (x, y)
+                        btn = self._hit_button(x, y, mode_cur, ctrl_open)
+                        if btn is not None:
+                            self._pressed_btn = btn
+                            self._stage_touch = False
+                        elif on_stage_view and in_rect(x, y, RECT_STAGE):
+                            self._pressed_btn = None
+                            self._stage_touch = True
+                            self._stage_moved = 0.0
+                            self._stage_last = (x, y)
+                        else:
+                            self._pressed_btn = None
+                            self._stage_touch = False
+                    elif self._stage_touch:
+                        dx = x - self._stage_last[0]
+                        dy = y - self._stage_last[1]
+                        self._stage_last = (x, y)
+                        self._stage_moved += (dx * dx + dy * dy) ** 0.5
+                        if self._stage_moved > 14.0:
+                            self.moku3d.on_drag(dx, dy, t0)
                 elif self._was_pressed:
                     self._was_pressed = False
-                    btn = self._pressed_btn
-                    self._pressed_btn = None
-                    if btn is not None and self._handle_button_release(btn):
-                        break
+                    if self._stage_touch:
+                        self._stage_touch = False
+                        if self._stage_moved <= 14.0:
+                            self.moku3d.on_poke(t0)
+                        else:
+                            self.moku3d.on_release(t0)
+                    else:
+                        btn = self._pressed_btn
+                        self._pressed_btn = None
+                        if btn is not None:
+                            self.moku3d.note_activity(t0)
+                            if self._handle_button_release(btn):
+                                break
 
                 snap = self.state.snapshot()
                 if snap.get("controls_open"):
@@ -751,6 +818,19 @@ def run_selfcheck() -> int:
 
     font_ok = Path(FONT_PATH).exists()
     print(f"[{'PASS' if font_ok else 'WARN'}] font ({FONT_PATH}): {font_ok}")
+
+    ctrl = Moku3DController(STAGE_W, STAGE_H)
+    if ctrl.available and ctrl.renderer is not None:
+        t0 = time.monotonic()
+        params = ctrl.build_params({"mood": "happy", "mode": "desk", "mood_updated_at": 1.0}, now=t0)
+        buf = ctrl.renderer.render_bytes(params)
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        ok3d = len(buf) == STAGE_W * STAGE_H * 3
+        print(f"[{'PASS' if ok3d else 'FAIL'}] moku3d native engine: {STAGE_W}x{STAGE_H} RGB888 in {dt_ms:.1f}ms")
+        if not ok3d:
+            ok = False
+    else:
+        print("[WARN] moku3d native engine unavailable; will fall back to PNG FrameCache")
 
     from o5_runner import find_o5_harness_dir
     hdir = find_o5_harness_dir()

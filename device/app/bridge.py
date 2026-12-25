@@ -116,6 +116,8 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                         "speed": snap["speed"],
                         "controls_open": snap["controls_open"],
                         "fps": snap["fps"],
+                        "renderer": snap.get("renderer", "frames"),
+                        "voice_level": snap.get("voice_level", 0.0),
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],
                         "mem_avail_mb": read_mem_avail_mb(),
@@ -218,6 +220,8 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                     self._send_json(200, state.master_current_flashcard())
                 elif action == "cycle_mood":
                     self._send_json(200, state.cycle_mood())
+                elif action == "poke":
+                    self._send_json(200, state.trigger_poke())
                 elif action == "open_controls":
                     self._send_json(200, state.open_controls())
                 elif action == "close_controls":

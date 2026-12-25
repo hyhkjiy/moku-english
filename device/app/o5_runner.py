@@ -33,6 +33,9 @@ SPEED_DIRECTIVES = {
 }
 _PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
 _AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
+_HWREF_DB_RE = re.compile(r"mic=(-?\d+(?:\.\d+)?)\s+out=(-?\d+(?:\.\d+)?)\s+dbfs", re.IGNORECASE)
+_REF_ACTIVE_RE = re.compile(r"ref_active=(\d+)%", re.IGNORECASE)
+_DOWN_KB_RE = re.compile(r"下行\s*(\d+(?:\.\d+)?)\s*kb/s", re.IGNORECASE)
 
 
 def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
@@ -310,6 +313,26 @@ class O5Runner:
                 continue
         return "\n".join(parts).lower()
 
+    def _estimate_voice_level(self, text: str) -> float:
+        level = 0.12
+        m_db = list(_HWREF_DB_RE.finditer(text))
+        if m_db:
+            mic_db = float(m_db[-1].group(1))
+            out_db = float(m_db[-1].group(2))
+            loudest = max(mic_db, out_db)
+            level = max(level, min(1.0, (loudest + 60.0) / 42.0))
+        m_ref = list(_REF_ACTIVE_RE.finditer(text))
+        if m_ref:
+            ref_pct = float(m_ref[-1].group(1))
+            if ref_pct > 5.0:
+                level = max(level, min(1.0, 0.35 + ref_pct / 130.0))
+        m_dn = list(_DOWN_KB_RE.finditer(text))
+        if m_dn:
+            down_kb = float(m_dn[-1].group(1))
+            if down_kb >= 4.0:
+                level = max(level, min(1.0, 0.40 + down_kb / 60.0))
+        return max(0.0, min(1.0, level))
+
     def _watch_loop(
         self,
         proc: subprocess.Popen,
@@ -323,10 +346,11 @@ class O5Runner:
             if proc.poll() is not None:
                 if not self._stop_event.is_set():
                     rc = proc.returncode
+                    self.state.set_voice_level(0.0)
                     self.state.exit_session(error=f"O5 exited ({rc})" if rc else None)
                 return
+            text = self._read_combined_tail(log_path, stderr_path, max_bytes=16384)
             if not marked_active:
-                text = self._read_combined_tail(log_path, stderr_path)
                 if any(marker in text for marker in READY_MARKERS):
                     self.state.mark_session_active()
                     marked_active = True
@@ -335,6 +359,8 @@ class O5Runner:
                     if snap["mode"] == "session" and snap["session_phase"] == "connecting":
                         self.state.set_mood("happy", "Almost ready...")
                     switched_happy = True
+            else:
+                self.state.set_voice_level(self._estimate_voice_level(text))
             self._stop_event.wait(0.25)
 
     def _close_stderr(self) -> None:
@@ -473,6 +499,7 @@ class O5Runner:
             watcher.join(timeout=1.5)
         self._close_stderr()
         self._restore_alsa_baseline()
+        self.state.set_voice_level(0.0)
         if was_running or self.state.snapshot().get("mode") == "session":
             self.state.exit_session()
         return {"ok": True, "stopped": was_running}
