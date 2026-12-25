@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Unit tests for apply_config.py, DeviceServerClient outbox sync, and O5Runner."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = REPO_ROOT / "device" / "app"
+HARNESS_DIR = REPO_ROOT / "device" / "harness"
+SERVER_DIR = REPO_ROOT / "server"
+
+for p in (APP_DIR, HARNESS_DIR, SERVER_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from app import MokuServer
+from apply_config import build_config
+from o5_runner import O5Runner, find_o5_harness_dir
+from server_client import DeviceServerClient
+from state import MokuState
+
+
+class TestApplyConfig(unittest.TestCase):
+    def test_merge_preserves_credentials_and_sets_tools(self) -> None:
+        base = {
+            "version": 1,
+            "foreground": {"endpoint": "wss://base", "apiKey": "", "autoStartSession": False, "taskPrompt": ""},
+            "audio": {"outputVolume": 14},
+            "video": {"enabled": True},
+            "log": {"file": "", "level": "info"},
+            "tools": {"custom": {"http": [], "mcp": []}},
+        }
+        inherit = {
+            "foreground": {"endpoint": "wss://custom.example", "apiKey": "sk-test-123", "voice": "builtin:v1"},
+            "network": {"mode": "wifi"},
+        }
+        tools = json.loads((HARNESS_DIR / "tools.template.json").read_text(encoding="utf-8"))
+        prompt = (HARNESS_DIR / "task_prompt.txt").read_text(encoding="utf-8")
+
+        merged = build_config(
+            base_cfg=base,
+            task_prompt=prompt,
+            tools=tools,
+            inherit_cfg=inherit,
+            volume=0,
+            mode="audio",
+            bridge_url="http://127.0.0.1:18790",
+        )
+        # Base dict untouched
+        self.assertEqual(base["foreground"]["apiKey"], "")
+        self.assertEqual(base["tools"]["custom"]["http"], [])
+        # Merged values correct
+        self.assertEqual(merged["foreground"]["apiKey"], "sk-test-123")
+        self.assertEqual(merged["foreground"]["endpoint"], "wss://custom.example")
+        self.assertTrue(merged["foreground"]["autoStartSession"])
+        self.assertEqual(merged["audio"]["outputVolume"], 0)
+        self.assertFalse(merged["video"]["enabled"])
+        self.assertEqual(len(merged["tools"]["custom"]["http"]), 4)
+        self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
+
+
+class TestDeviceServerSync(unittest.TestCase):
+    def test_online_sync_and_offline_outbox_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_data = root / "dev"
+            srv_data = root / "srv_data"
+            vault = root / "vault"
+
+            # Queue offline write first (pointing to closed port)
+            offline_client = DeviceServerClient(data_dir=dev_data, server_url="http://127.0.0.1:1", timeout=0.4)
+            state = MokuState(data_dir=dev_data, server_client=offline_client)
+            res = state.log_english_tip("I very like tea", "I'm really into tea", "very 不修饰动词")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["synced"])
+            self.assertTrue((dev_data / "outbox.jsonl").is_file())
+
+            # Now start real ephemeral MokuServer and flush
+            srv = MokuServer(host="127.0.0.1", port=0, data_dir=srv_data, vault_dir=vault, quiet=True)
+            srv.start()
+            try:
+                url = f"http://{srv.address[0]}:{srv.address[1]}"
+                offline_client.server_url = url
+                self.assertTrue(state.sync_from_server())
+                self.assertFalse((dev_data / "outbox.jsonl").exists())
+
+                reviews = srv.store.list_reviews()
+                natives = [t["native_way"] for t in reviews["tips"]]
+                self.assertIn("I'm really into tea", natives)
+
+                done = state.finish_session("Synced session test", mode="omni")
+                self.assertTrue(done["synced"])
+                self.assertEqual(srv.store.list_reviews()["sessions_count"], 1)
+            finally:
+                srv.stop()
+
+
+class TestO5Runner(unittest.TestCase):
+    def test_find_executable_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "1.1.14"
+            good = root / "1.1.12"
+            bad.mkdir()
+            good.mkdir()
+            (bad / "o5-harness-rs").write_text("#!/bin/sh\n", encoding="utf-8")
+            (bad / "o5-harness-rs").chmod(0o644)
+            (good / "o5-harness-rs").write_text("#!/bin/sh\n", encoding="utf-8")
+            (good / "o5-harness-rs").chmod(0o755)
+            found = find_o5_harness_dir([bad, good])
+            self.assertEqual(found, good)
+
+    def test_start_ready_transition_and_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_script = root / "mock_o5.py"
+            mock_script.write_text(
+                "import signal, sys, time\n"
+                "from pathlib import Path\n"
+                "log_path = Path(sys.argv[sys.argv.index('--log-file') + 1])\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "time.sleep(0.35)\n"
+                "log_path.write_text('info: session.created ok\\n', encoding='utf-8')\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            state = MokuState(data_dir=root / "state")
+            runner = O5Runner(
+                state=state,
+                default_config=root / "cfg.json",
+                default_log=root / "o5.log",
+                command_override=[sys.executable, str(mock_script)],
+                almost_ready_s=10.0,
+            )
+            started = runner.start(mode="audio")
+            self.assertTrue(started["ok"])
+            self.assertTrue(runner.is_running())
+            self.assertEqual(state.snapshot()["mood"], "sleepy")
+            self.assertEqual(state.snapshot()["session_phase"], "connecting")
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if state.snapshot()["session_phase"] == "active":
+                    break
+                time.sleep(0.1)
+
+            snap = state.snapshot()
+            self.assertEqual(snap["session_phase"], "active")
+            self.assertEqual(snap["mood"], "hug")
+
+            stopped = runner.stop()
+            self.assertTrue(stopped["ok"])
+            self.assertTrue(stopped["stopped"])
+            self.assertFalse(runner.is_running())
+            self.assertEqual(state.snapshot()["mode"], "desk")
+
+
+if __name__ == "__main__":
+    unittest.main()

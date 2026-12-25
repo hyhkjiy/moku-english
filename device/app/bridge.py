@@ -49,7 +49,7 @@ def _encode_json(payload: dict[str, Any], max_bytes: int | None = None) -> bytes
     return json.dumps(fallback, ensure_ascii=False).encode("utf-8")
 
 
-def _make_handler(state: MokuState, quiet: bool):
+def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
     class MokuBridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -94,6 +94,7 @@ def _make_handler(state: MokuState, quiet: bool):
             path = urlparse(self.path).path.rstrip("/") or "/"
             if path == "/health":
                 snap = state.snapshot()
+                o5_running = bool(o5_runner.is_running()) if o5_runner is not None else False
                 self._send_json(
                     200,
                     {
@@ -101,15 +102,22 @@ def _make_handler(state: MokuState, quiet: bool):
                         "mood": snap["mood"],
                         "phrase": snap["phrase"],
                         "mode": snap["mode"],
+                        "session_mode": snap["session_mode"],
+                        "session_phase": snap["session_phase"],
+                        "o5_running": o5_running,
                         "fps": snap["fps"],
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],
                         "mem_avail_mb": read_mem_avail_mb(),
+                        "server_synced": snap["server_synced"],
+                        "server_url": snap["server_url"],
                     },
                 )
                 return
             if path == "/state":
-                self._send_json(200, state.snapshot())
+                snap = state.snapshot()
+                snap["o5_running"] = bool(o5_runner.is_running()) if o5_runner is not None else False
+                self._send_json(200, snap)
                 return
             self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
 
@@ -200,6 +208,23 @@ def _make_handler(state: MokuState, quiet: bool):
                     self._send_json(200, state.master_current_flashcard())
                 elif action == "cycle_mood":
                     self._send_json(200, state.cycle_mood())
+                elif action == "sync_server":
+                    ok = state.sync_from_server()
+                    self._send_json(200, {"ok": ok, "server_synced": ok})
+                elif action == "start_session":
+                    if o5_runner is None:
+                        self._send_json(503, {"ok": False, "error": "O5 runner unavailable"})
+                        return
+                    res = o5_runner.start(
+                        mode=str(args.get("mode") or "audio"),
+                        config_path=args.get("config_path"),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif action == "stop_session":
+                    if o5_runner is None:
+                        self._send_json(200, state.exit_session())
+                        return
+                    self._send_json(200, o5_runner.stop())
                 elif action == "set_mode":
                     try:
                         res = state.set_mode(str(args.get("mode") or ""))
@@ -229,9 +254,11 @@ class MokuBridgeServer:
         state: MokuState,
         host: str | None = None,
         port: int | None = None,
+        o5_runner: Any | None = None,
         quiet: bool = True,
     ) -> None:
         self.state = state
+        self.o5_runner = o5_runner
         self.host = host if host is not None else os.environ.get("MOKU_BRIDGE_HOST", "127.0.0.1")
         self.port = int(port) if port is not None else int(os.environ.get("MOKU_BRIDGE_PORT", "18790"))
         self.quiet = quiet
@@ -248,7 +275,7 @@ class MokuBridgeServer:
     def start(self) -> None:
         if self._server is not None:
             return
-        handler = _make_handler(self.state, self.quiet)
+        handler = _make_handler(self.state, self.o5_runner, self.quiet)
         self._server = _ReusableThreadingHTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever,

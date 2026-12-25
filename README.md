@@ -2,15 +2,7 @@
 
 把原创液态电子宠物 **Moku** 装进 **松果 CAM（PineaCam / MaixCAM2）**，做一台**白天工位静音陪写、回家脱手机全双工聊英文**的桌面英语语伴。
 
-> 基于 OpenBMB **MiniCPM-o 5**（通过 O5 Harness `--headless` 运行实时全双工语音/视觉与回声消除）+ **MiniCPM5-15B-A2.5B**（会话复盘与间隔重复）+ 自托管 Web 复习本（兼容 Markdown / Obsidian）。
-
-## 为什么是这个形态？
-
-- **2.4 寸屏不强行塞小字新闻**：48.8 × 36.6 mm 的 IPS 屏全屏放一只高对比度哑光线条 **Moku** 动图，底部最多显示 **1 句超大号地道英文短语**，50 cm 外也一眼看得清。
-- **工位与居家双模解耦**：
-  - **工位静音模式（0 分贝）**：不拉起语音进程，全屏播放 Moku 陪写状态，伸手点一下弹 1 张昨日复盘闪卡。
-  - **居家全双工模式**：一键拉起 `o5-harness-rs --headless`（支持 `audio` 纯语音闲聊与 `omni` 拿身边实物 Show & Tell），模型通过本地 HTTP 工具实时切换 Moku 的 11 种表情与短语气泡，并把你的中式英语（Chinglish）纠错记录推回服务端。
-- **零美术返工、支持换皮肤**：内置源自 `moku-ip`（`styles/matte-line/`）的 11 套透明底 GIF，按同样命名规范替换即可换肤。
+> 基于 OpenBMB **MiniCPM-o 5**（通过 O5 Harness `--headless` 运行实时全双工语音/视觉与回声消除）+ 可选 **MiniCPM5-15B-A2.5B**（会话复盘与明日追问）+ 零依赖自托管 Web 复习本（SQLite + Markdown/Obsidian）。
 
 ## 架构总览
 
@@ -20,17 +12,65 @@
          ▼
 ┌─ 松果 CAM（MaixCAM2 1GB / Ubuntu 22.04）───────────────────────┐
 │  1. MaixPy Moku 全屏 App（640×480，独占 Display + TouchScreen） │
-│     • 工位：0 分贝桌宠 + 大字闪卡点击                           │
+│     • 工位：0 分贝桌宠 + 大字闪卡复习                           │
 │     • 居家：拉起 --headless，建连时播 sleepy→happy 起床过渡      │
 │        ▲                                                       │
 │        │ 本地状态桥 (127.0.0.1:18790)                           │
-│  2. o5-harness-rs --headless（零显示冲突，已真机实测）           │
-│     • audio：+3 MB RAM / 0 MB CMM（纯语音全双工）                │
-│     • omni ：+27 MB RAM / +22 MB CMM（带 512×384 背面镜头）     │
+│  2. o5-harness-rs --headless（零显示冲突，独立配置不碰系统文件） │
+│     • audio：纯语音全双工闲聊                                   │
+│     • omni ：背面镜头实物 Show & Tell                            │
 └────────────────────────────────────────────────────────────────┘
-         │ 局域网 / 公网 HTTP（设备扫码配对）
+         │ 局域网 / 公网 HTTP（离线自动入 outbox.jsonl 补传）
          ▼
-  自托管 Moku Server + Web 复习本（Python 3 标准库 + SQLite + Markdown/Obsidian）
+  自托管 Moku Server + Web 复习本（Python 3 标准库 + SQLite + Obsidian）
+```
+
+## 快速启动
+
+### 1. 启动自托管服务端 & Web 复习本
+
+```bash
+cp .env.example .env   # 可选：按需配置 MOKU_AUTH_TOKEN / LLM_API_KEY
+python3 server/app.py --host 0.0.0.0 --port 18790
+```
+
+浏览器打开 `http://127.0.0.1:18790` 即可使用三个核心页面：
+- **Today & Review**：魂火连胜、纠错本（`你说的` vs `地道表达` + 掌握状态 + 添加闪卡）、历史会话与 `vault/` Markdown 文件。
+- **Topics**：今日主线话题、一键拉取免费 Hacker News 英文话题、自定义话题。
+- **Device Pairing**：查看局域网服务端地址、配对 Payload 与一键烧录命令。
+
+也可使用 Docker Compose：
+
+```bash
+docker compose up -d --build
+```
+
+### 2. 一键烧录到松果 CAM（MaixCAM2）
+
+```bash
+./device/deploy_mvp.sh --server-url http://<你的电脑局域网IP>:18790 --launch
+```
+
+- 默认导出 11 套 `260×260` 暖纸底 `#FAF6EE` PNG 序列帧 + `128×128` Launcher 图标。
+- 在板端 `/root/.config/moku_english/` 独立写入 `device_config.json` 与 `o5_moku_config.json`（**不改动 `/maixapp/modelbest/`，也不覆盖 `/root/o5_config.json`**）。
+- 可通过 `--volume 0` 生成静音测试配置；默认音量 `14`。
+
+### 3. 本地测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+### 4. 板端快速联调（SSH）
+
+```bash
+# 健康检查（含实时 FPS、连胜、同步状态、可用内存）
+curl -s http://127.0.0.1:18790/health
+
+# 实时切换 Moku 表情与底部大字短语
+curl -s -X POST http://127.0.0.1:18790/tools/set_moku_mood \
+  -H "Content-Type: application/json" \
+  -d '{"mood":"cheer","phrase":"Nailed it!"}'
 ```
 
 ## 目录结构
@@ -39,28 +79,17 @@
 moku-english/
 ├── assets/
 │   ├── moku/                   # 11 套哑光线条版 Moku 透明底 GIF（源自 moku-ip）
-│   └── build_device_frames.py  # 将透明 GIF 预合成到暖纸底并导出板端轻量 PNG 序列帧
+│   └── build_device_frames.py  # 预合成到暖纸底并导出板端 PNG 序列帧 + 图标
 ├── device/
-│   ├── app/                    # [M1] MaixPy 全屏 Moku 应用与本地状态桥
-│   └── harness/                # [M2] O5 Harness 人设、工具模板与安全合并部署脚本
-├── server/                     # [M2] 自托管复习本服务端与零依赖 Web UI
-├── docs/
-│   └── MVP.md                  # 完整 MVP 方案、状态机映射、工具契约与实机验收标准
-├── tests/                      # 本地单元测试
-├── AGENTS.md                   # 给 AI 编程助手的部署与开发指引
-└── .env.example                # 零密钥环境变量模板
+│   ├── app/                    # MaixPy 全屏应用、LRU 帧缓存、状态桥、离线同步与 O5 生命周期
+│   ├── harness/                # 英语语伴人设、4 工具模板与安全合并脚本 apply_config.py
+│   ├── deploy_m1.sh            # M1 轻量部署脚本
+│   └── deploy_mvp.sh           # 完整 MVP 一键烧录与配对脚本
+├── server/                     # 零依赖 SQLite + Obsidian 导出 + 3 页 Web 复习本
+├── docs/MVP.md                 # MVP 方案、状态机映射与工具契约
+├── tests/                      # 资产、状态机、桥接、服务端与 O5 生命周期单元测试
+└── docker-compose.yml          # 可选容器化部署
 ```
-
-## 快速预览（资产预处理）
-
-当前仓库处于 **骨架 + MVP 方案阶段**，可直接测试动图序列帧导出：
-
-```bash
-pip3 install pillow
-python3 assets/build_device_frames.py
-```
-
-详细实现方案、11 套表情映射、4 个 O5 Harness 自定义工具契约与分阶段里程碑见 [docs/MVP.md](docs/MVP.md)。
 
 ## 关联与致谢
 

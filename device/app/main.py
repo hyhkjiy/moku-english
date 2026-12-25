@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Moku English M1 fullscreen player and local status bridge for MaixCAM2."""
+"""Moku English fullscreen player, O5 Harness controller, and local status bridge for MaixCAM2."""
 from __future__ import annotations
 
 import gc
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.request
@@ -19,6 +21,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge import MokuBridgeServer
+from o5_runner import O5Runner
+from server_client import DeviceServerClient
 from state import MokuState, VALID_MOODS
 
 W, H = 640, 480
@@ -30,6 +34,7 @@ FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 BUSY_FILE = Path("/maixapp/modelbest/run/busy")
 FRAMES_DIR = SCRIPT_DIR / "frames"
 MANIFEST_PATH = FRAMES_DIR / "manifest.json"
+DEFAULT_DATA_DIR = Path(os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_english"))
 
 # Hit regions (x, y, w, h)
 RECT_EXIT = (560, 6, 68, 34)
@@ -42,6 +47,7 @@ RECT_BTN_CARD = (430, 396, 186, 68)
 RECT_CARD_BOX = (24, 54, 592, 328)
 RECT_BTN_MASTER = (24, 396, 288, 68)
 RECT_BTN_NEXT = (328, 396, 288, 68)
+RECT_BTN_STOP_SESSION = (360, 396, 256, 68)
 
 
 def in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
@@ -65,6 +71,42 @@ def clear_busy() -> None:
         pass
 
 
+def escape_launcher_cgroup() -> None:
+    """Move out of launcher.service cgroup so o5-harness-rs won't kill launcher_daemon under us."""
+    try:
+        cgroup_path = Path("/proc/self/cgroup")
+        if not cgroup_path.is_file():
+            return
+        if "launcher.service" not in cgroup_path.read_text(encoding="utf-8"):
+            return
+        Path("/sys/fs/cgroup/cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        return
+    try:
+        os.setsid()
+    except OSError:
+        pass
+
+
+def ensure_launcher_running() -> None:
+    """Best-effort restore launcher.service on clean exit if it is no longer running."""
+    if sys.platform != "linux":
+        return
+    try:
+        res = subprocess.run(["pgrep", "-x", "launcher_daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0:
+            return
+        subprocess.Popen(
+            ["systemctl", "start", "launcher.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def _init_colors(image_mod) -> dict[str, Any]:
     rgb = image_mod.Color.from_rgb
     return {
@@ -82,6 +124,7 @@ def _init_colors(image_mod) -> dict[str, Any]:
         "sage": rgb(54, 148, 102),            # #369466
         "sage_press": rgb(40, 118, 80),
         "danger": rgb(194, 72, 68),           # #C24844
+        "danger_press": rgb(156, 52, 48),
         "white": rgb(255, 253, 249),
     }
 
@@ -113,7 +156,6 @@ def _wrap_text(image_mod, text: str, max_width: int, scale: float, max_lines: in
                     lines.append(cur)
                     cur = word
                 else:
-                    # Single long word: hard-split by char
                     chunk = ""
                     for ch in word:
                         if _text_size(image_mod, chunk + ch, scale)[0] <= max_width:
@@ -164,6 +206,11 @@ def _draw_box(canvas, rect: tuple[int, int, int, int], fill, border=None, border
     canvas.draw_rect(x, y, w, h, fill, thickness=-1)
     if border is not None:
         canvas.draw_rect(x, y, w, h, border, thickness=border_w)
+
+
+def _format_elapsed(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
 class FrameCache:
@@ -226,8 +273,14 @@ class MokuDeviceApp:
             image.set_default_font("zh")
         self.c = _init_colors(image)
 
-        self.state = MokuState()
-        self.bridge = MokuBridgeServer(self.state, quiet=True)
+        self.server_client = DeviceServerClient(data_dir=DEFAULT_DATA_DIR)
+        self.state = MokuState(data_dir=DEFAULT_DATA_DIR, server_client=self.server_client)
+        self.o5_runner = O5Runner(
+            state=self.state,
+            default_config=Path(self.server_client.o5_config_path),
+            default_log=DEFAULT_DATA_DIR / "o5_harness.log",
+        )
+        self.bridge = MokuBridgeServer(self.state, o5_runner=self.o5_runner, quiet=True)
         self.frames = FrameCache(FRAMES_DIR, image, max_moods=4)
 
         self.disp = display.Display(W, H, image.Format.FMT_RGB888)
@@ -247,6 +300,10 @@ class MokuDeviceApp:
         self._stop_requested = True
 
     def _hit_button(self, x: int, y: int, mode: str) -> str | None:
+        if mode == "session":
+            if in_rect(x, y, RECT_BTN_STOP_SESSION):
+                return "stop_session"
+            return None
         if mode == "flashcard":
             if in_rect(x, y, RECT_BACK):
                 return "back"
@@ -280,21 +337,11 @@ class MokuDeviceApp:
         elif btn == "master":
             self.state.master_current_flashcard()
         elif btn == "audio":
-            self.state.set_mood(
-                "hug",
-                "M2: Audio chat soon",
-                duration_s=2.5,
-                revert_mood="happy",
-                revert_phrase="Tap for a quick flashcard",
-            )
+            self.o5_runner.start(mode="audio")
         elif btn == "omni":
-            self.state.set_mood(
-                "blush",
-                "M2: Show & Tell soon",
-                duration_s=2.5,
-                revert_mood="happy",
-                revert_phrase="Tap for a quick flashcard",
-            )
+            self.o5_runner.start(mode="omni")
+        elif btn == "stop_session":
+            self.o5_runner.stop()
         return False
 
     def _advance_sprite(self, mood: str, now: float):
@@ -319,33 +366,10 @@ class MokuDeviceApp:
         ty = y + (h - th) // 2 - 2
         _draw_centered_text(self.canvas, self.image, x + w // 2, ty, label, fg, scale)
 
-    def _render_desk(self, snap: dict[str, Any], now: float) -> None:
+    def _draw_bubble(self, phrase: str) -> None:
         c = self.c
         canvas = self.canvas
-        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
-
-        # Top bar
-        canvas.draw_circle(24, 23, 7, c["flame"], thickness=-1)
-        mood = snap["mood"]
-        streak = snap["streak_days"]
-        pending = snap["pending_count"]
-        header_left = f"Moku · {mood}   连胜 {streak}天"
-        canvas.draw_string(38, 12, header_left, c["ink"], scale=0.62, wrap=False)
-
-        pending_label = f"待复习 {pending}"
-        pw, _ = _text_size(self.image, pending_label, 0.60)
-        canvas.draw_string(RECT_EXIT[0] - pw - 14, 13, pending_label, c["muted"], scale=0.60, wrap=False)
-
-        exit_fill = c["charcoal_press"] if self._pressed_btn == "exit" else c["surface"]
-        self._draw_button(RECT_EXIT, "退出", exit_fill, c["danger"], border=c["border"], scale=0.56)
-
-        # Sprite
-        sprite = self._advance_sprite(mood, now)
-        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
-
-        # Phrase bubble
         _draw_box(canvas, RECT_BUBBLE, c["surface"], border=c["border"], border_w=2)
-        phrase = snap["phrase"] or ""
         bx, by, bw, bh = RECT_BUBBLE
         max_tw = bw - 36
         scale = 0.92
@@ -360,6 +384,35 @@ class MokuDeviceApp:
             _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], scale)
             yy += line_h
 
+    def _render_desk(self, snap: dict[str, Any], now: float) -> None:
+        c = self.c
+        canvas = self.canvas
+        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
+
+        # Top bar
+        dot_color = c["sage"] if snap.get("server_synced") else c["flame"]
+        canvas.draw_circle(24, 23, 7, dot_color, thickness=-1)
+        mood = snap["mood"]
+        streak = snap["streak_days"]
+        pending = snap["pending_count"]
+        sync_tag = "在线" if snap.get("server_synced") else "离线"
+        header_left = f"Moku · {mood}   连胜 {streak}天"
+        canvas.draw_string(38, 12, header_left, c["ink"], scale=0.60, wrap=False)
+
+        right_label = f"{sync_tag} · 待复习 {pending}"
+        pw, _ = _text_size(self.image, right_label, 0.56)
+        canvas.draw_string(RECT_EXIT[0] - pw - 14, 14, right_label, c["muted"], scale=0.56, wrap=False)
+
+        exit_fill = c["charcoal_press"] if self._pressed_btn == "exit" else c["surface"]
+        self._draw_button(RECT_EXIT, "退出", exit_fill, c["danger"], border=c["border"], scale=0.56)
+
+        # Sprite
+        sprite = self._advance_sprite(mood, now)
+        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+
+        # Phrase bubble
+        self._draw_bubble(snap["phrase"] or "")
+
         # Bottom action buttons
         audio_fill = c["charcoal_press"] if self._pressed_btn == "audio" else c["charcoal"]
         omni_fill = c["charcoal_press"] if self._pressed_btn == "omni" else c["charcoal"]
@@ -368,6 +421,41 @@ class MokuDeviceApp:
         self._draw_button(RECT_BTN_AUDIO, "闲聊 Audio", audio_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_CARD, "复习闪卡", card_fill, c["white"], scale=0.74)
+
+    def _render_session(self, snap: dict[str, Any], now: float) -> None:
+        c = self.c
+        canvas = self.canvas
+        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
+
+        smode = snap.get("session_mode") or "audio"
+        phase = snap.get("session_phase") or "connecting"
+        elapsed = _format_elapsed(snap.get("session_elapsed_s") or 0.0)
+        dot_color = c["sage"] if phase == "active" else c["flame"]
+        canvas.draw_circle(24, 23, 7, dot_color, thickness=-1)
+
+        if phase == "active":
+            mode_label = "Omni 看物中" if smode == "omni" else "Audio 对话中"
+        else:
+            mode_label = "Omni 连接中..." if smode == "omni" else "Audio 连接中..."
+        canvas.draw_string(38, 12, f"{mode_label}   {elapsed}", c["ink"], scale=0.62, wrap=False)
+
+        streak_txt = f"连胜 {snap['streak_days']}天"
+        sw, _ = _text_size(self.image, streak_txt, 0.58)
+        canvas.draw_string(W - sw - 24, 13, streak_txt, c["muted"], scale=0.58, wrap=False)
+
+        # Sprite
+        sprite = self._advance_sprite(snap["mood"], now)
+        canvas.draw_image(SPRITE_X, SPRITE_Y, sprite)
+
+        # Live bubble
+        self._draw_bubble(snap["phrase"] or "")
+
+        # Bottom hint + prominent Stop button
+        hint = "说话即可打断 · 直接开口聊" if phase == "active" else "正在连接 MiniCPM-o 5..."
+        canvas.draw_string(28, 420, hint, c["muted"], scale=0.62, wrap=False)
+
+        stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
+        self._draw_button(RECT_BTN_STOP_SESSION, "结束对话", stop_fill, c["white"], scale=0.80)
 
     def _render_flashcard(self, snap: dict[str, Any]) -> None:
         c = self.c
@@ -382,7 +470,6 @@ class MokuDeviceApp:
         back_fill = c["surface_press"] if self._pressed_btn == "back" else c["surface"]
         self._draw_button(RECT_BACK, "返回", back_fill, c["ink"], border=c["border"], scale=0.58)
 
-        # Card body
         cx, cy, cw, ch = RECT_CARD_BOX
         center_x = cx + cw // 2
         _draw_box(canvas, RECT_CARD_BOX, c["card"], border=c["border"], border_w=2)
@@ -394,7 +481,6 @@ class MokuDeviceApp:
             _draw_centered_text(canvas, self.image, center_x, yy, line, c["muted"], 0.80)
             yy += 30
 
-        # Divider
         div_y = cy + 128
         canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
 
@@ -415,18 +501,22 @@ class MokuDeviceApp:
             _draw_centered_text(canvas, self.image, center_x, ty, line, c["muted"], 0.66)
             ty += 24
 
-        # Bottom buttons
         master_fill = c["sage_press"] if self._pressed_btn == "master" else c["sage"]
         next_fill = c["surface_press"] if self._pressed_btn == "next" else c["surface"]
         self._draw_button(RECT_BTN_MASTER, "记住了", master_fill, c["white"], scale=0.80)
         self._draw_button(RECT_BTN_NEXT, "下一张", next_fill, c["ink"], border=c["border"], scale=0.80)
 
     def run(self) -> int:
+        escape_launcher_cgroup()
         signal.signal(signal.SIGTERM, self._request_stop)
         signal.signal(signal.SIGINT, self._request_stop)
         write_busy()
         self.bridge.start()
         print(f"[moku] bridge listening on http://{self.bridge.address[0]}:{self.bridge.address[1]}", flush=True)
+
+        # Non-blocking initial sync from Moku Server
+        if self.server_client.configured:
+            threading.Thread(target=self.state.sync_from_server, name="moku-sync", daemon=True).start()
 
         target_dt = 0.068  # ~14.7 FPS ceiling
         fps_win_start = time.monotonic()
@@ -454,6 +544,8 @@ class MokuDeviceApp:
                 snap = self.state.snapshot()
                 if snap["mode"] == "flashcard":
                     self._render_flashcard(snap)
+                elif snap["mode"] == "session":
+                    self._render_session(snap, t0)
                 else:
                     self._render_desk(snap, t0)
 
@@ -475,17 +567,18 @@ class MokuDeviceApp:
             traceback.print_exc()
             return 1
         finally:
+            self.o5_runner.stop()
             self.bridge.stop()
             clear_busy()
+            ensure_launcher_running()
             print("[moku] exited cleanly", flush=True)
 
 
 def run_selfcheck() -> int:
-    """Headless self-check: validates frames, font, and HTTP bridge without touching Display/VO."""
+    """Headless self-check: validates frames, font, O5 binary discovery, and HTTP bridge."""
     ok = True
-    print("=== MOKU ENGLISH M1 SELFCHECK ===")
+    print("=== MOKU ENGLISH MVP SELFCHECK ===")
 
-    # 1. Check manifest & frames
     if not MANIFEST_PATH.exists():
         print(f"[FAIL] missing manifest: {MANIFEST_PATH}")
         return 1
@@ -505,11 +598,13 @@ def run_selfcheck() -> int:
     else:
         print(f"[PASS] frames: {len(VALID_MOODS)} moods, {total_files} PNG files verified")
 
-    # 2. Check font
     font_ok = Path(FONT_PATH).exists()
     print(f"[{'PASS' if font_ok else 'WARN'}] font ({FONT_PATH}): {font_ok}")
 
-    # 3. Check ephemeral bridge round-trip
+    from o5_runner import find_o5_harness_dir
+    hdir = find_o5_harness_dir()
+    print(f"[{'PASS' if hdir else 'WARN'}] o5-harness-rs executable dir: {hdir}")
+
     state = MokuState()
     bridge = MokuBridgeServer(state, host="127.0.0.1", port=0, quiet=True)
     bridge.start()

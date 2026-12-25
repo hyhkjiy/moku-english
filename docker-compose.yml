@@ -1,0 +1,19 @@
+services:
+  moku-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: moku-english-server
+    ports:
+      - "18790:18790"
+    environment:
+      - MOKU_HOST=0.0.0.0
+      - MOKU_PORT=18790
+      - MOKU_AUTH_TOKEN=${MOKU_AUTH_TOKEN:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.modelbest.cn/v1}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-MiniCPM5-15B-A2.5B}
+    volumes:
+      - ./data:/data
+      - ./vault:/vault
+    restart: unless-stopped

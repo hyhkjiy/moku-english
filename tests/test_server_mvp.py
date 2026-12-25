@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Unit tests for Moku English self-hosted server, SQLite store, Obsidian export, and auth."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVER_DIR = REPO_ROOT / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from app import MokuServer
+from storage import MokuStore
+
+
+class TestMokuServerMVP(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.data_dir = self.root / "data"
+        self.vault_dir = self.root / "vault"
+        self.server = MokuServer(
+            host="127.0.0.1",
+            port=0,
+            data_dir=self.data_dir,
+            vault_dir=self.vault_dir,
+            auth_token="",
+            quiet=True,
+        )
+        self.server.start()
+        host, port = self.server.address
+        self.base = f"http://{host}:{port}"
+
+    def tearDown(self) -> None:
+        self.server.stop()
+        self._tmp.cleanup()
+
+    def _get(self, path: str, headers: dict | None = None) -> tuple[int, str]:
+        req = urllib.request.Request(f"{self.base}{path}", headers=headers or {}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return err.code, err.read().decode("utf-8")
+
+    def _post(self, path: str, payload: dict, headers: dict | None = None) -> tuple[int, dict]:
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_web_ui_and_health(self) -> None:
+        code, html = self._get("/")
+        self.assertEqual(code, 200)
+        self.assertIn("Today &amp; Review", html)
+        self.assertIn("Topics", html)
+        self.assertIn("Device Pairing", html)
+
+        code, raw = self._get("/health")
+        self.assertEqual(code, 200)
+        health = json.loads(raw)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["total_tips"], 8)
+
+    def test_mission_flashcards_tips_sessions_and_obsidian(self) -> None:
+        code, raw = self._get("/api/mission")
+        self.assertEqual(code, 200)
+        mission = json.loads(raw)
+        self.assertTrue(mission["ok"])
+        self.assertLessEqual(len(mission["review_cards"]), 3)
+
+        # Master a card
+        code, body = self._post("/api/flashcards/card_01/master", {"mastered": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["flashcard"]["mastered"])
+
+        # Add a tip
+        code, body = self._post(
+            "/api/tips",
+            {"user_said": "I open the computer", "native_way": "I turn on the computer", "reason": "电器用 turn on"},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        notebook = self.vault_dir / "chinglish-notebook.md"
+        self.assertTrue(notebook.is_file())
+        nb_text = notebook.read_text(encoding="utf-8")
+        self.assertIn("I turn on the computer", nb_text)
+        self.assertIn("已掌握", nb_text)
+
+        # Finish session twice on same day -> streak increments once
+        code, s1 = self._post("/api/sessions/finish", {"summary": "First coffee chat", "mode": "audio"})
+        self.assertEqual(code, 200)
+        self.assertEqual(s1["streak_days"], 1)
+        code, s2 = self._post("/api/sessions/finish", {"summary": "Showed my mug", "mode": "omni"})
+        self.assertEqual(code, 200)
+        self.assertEqual(s2["streak_days"], 1)
+
+        daily_md = self.vault_dir / f"{dt.date.today().isoformat()}-moku-english.md"
+        self.assertTrue(daily_md.is_file())
+        daily_text = daily_md.read_text(encoding="utf-8")
+        self.assertIn("tags: [moku-english, english-practice]", daily_text)
+        self.assertIn("First coffee chat", daily_text)
+        self.assertIn("Showed my mug", daily_text)
+
+        # Reviews endpoint
+        code, raw = self._get("/api/reviews")
+        self.assertEqual(code, 200)
+        rev = json.loads(raw)
+        self.assertEqual(rev["sessions_count"], 2)
+        self.assertEqual(rev["mastered_count"], 1)
+        self.assertIn(daily_md.name, rev["vault_files"])
+        self.assertIn("chinglish-notebook.md", rev["vault_files"])
+
+    def test_topics_and_pairing(self) -> None:
+        with mock.patch("app.fetch_hn_topics", return_value=[
+            {"title": "Show HN: Tiny Desktop Pet", "summary": "Talk about it", "url": "https://example.com", "source": "hn"}
+        ]):
+            code, raw = self._get("/api/topics?refresh=1")
+            self.assertEqual(code, 200)
+            titles = [t["title"] for t in json.loads(raw)["topics"]]
+            self.assertIn("Show HN: Tiny Desktop Pet", titles)
+
+        code, body = self._post("/api/topics", {"title": "Talk about my mechanical keyboard", "summary": "Show switches"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["topic"]["active"])
+
+        code, raw = self._get("/api/mission")
+        self.assertEqual(json.loads(raw)["topic"], "Talk about my mechanical keyboard")
+
+        code, raw = self._get("/api/pairing")
+        self.assertEqual(code, 200)
+        pair = json.loads(raw)
+        self.assertIn("deploy_mvp.sh", pair["deploy_cmd"])
+        self.assertIn("server_url", pair["payload"])
+
+    def test_auth_token_enforcement(self) -> None:
+        tmp2 = tempfile.TemporaryDirectory()
+        srv = MokuServer(
+            host="127.0.0.1",
+            port=0,
+            data_dir=Path(tmp2.name) / "data",
+            vault_dir=Path(tmp2.name) / "vault",
+            auth_token="secret-xyz-123",
+            quiet=True,
+        )
+        srv.start()
+        try:
+            base = f"http://{srv.address[0]}:{srv.address[1]}"
+            # Health remains open
+            with urllib.request.urlopen(f"{base}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            # Protected API rejects missing token
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"{base}/api/mission", timeout=3)
+            self.assertEqual(ctx.exception.code, 401)
+            # Accepts X-Moku-Token
+            req = urllib.request.Request(f"{base}/api/mission", headers={"X-Moku-Token": "secret-xyz-123"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            srv.stop()
+            tmp2.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

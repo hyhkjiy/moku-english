@@ -41,7 +41,7 @@ DEFAULT_MOOD_PHRASES = {
     "thanks": "Great talk today!",
 }
 
-DEFAULT_TOPIC = "What made you smile or annoyed today at your desk?"
+DEFAULT_TOPIC = "What made you smile or annoyed at your desk today?"
 
 DEFAULT_FLASHCARDS = (
     {
@@ -118,12 +118,19 @@ def normalize_mood(mood: str) -> str:
 class MokuState:
     """Shared state accessed concurrently by the MaixPy render loop and HTTP bridge."""
 
-    def __init__(self, data_dir: Path | None = None, initial_mood: str = "happy", initial_phrase: str | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        initial_mood: str = "happy",
+        initial_phrase: str | None = None,
+        server_client: Any | None = None,
+    ) -> None:
         default_dir = os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_english")
         self.data_dir = Path(data_dir) if data_dir is not None else Path(default_dir)
         self.state_file = self.data_dir / "state.json"
         self.tips_file = self.data_dir / "tips.jsonl"
         self.sessions_file = self.data_dir / "sessions.jsonl"
+        self.server_client = server_client
 
         self._lock = threading.RLock()
         self.started_at = time.monotonic()
@@ -135,6 +142,9 @@ class MokuState:
             else "Tap for a quick flashcard"
         )
         self._mode = "desk"
+        self._session_mode = ""
+        self._session_phase = ""
+        self._session_started_at = 0.0
         self._mood_revert_at: float | None = None
         self._revert_mood: str | None = None
         self._revert_phrase: str | None = None
@@ -149,6 +159,7 @@ class MokuState:
         self._sessions_count = 0
         self._fps = 0.0
         self._topic = DEFAULT_TOPIC
+        self._server_synced = False
 
         self._load_persisted()
 
@@ -220,6 +231,102 @@ class MokuState:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+    def sync_from_server(self) -> bool:
+        """Pull mission & flashcards from Moku Server and flush any queued offline writes."""
+        client = self.server_client
+        if client is None or not getattr(client, "configured", False):
+            return False
+        client.flush_outbox()
+        mission = client.fetch_mission()
+        cards = client.fetch_flashcards()
+        if mission is None and cards is None:
+            with self._lock:
+                self._server_synced = False
+            return False
+        with self._lock:
+            if isinstance(mission, dict):
+                topic = mission.get("topic")
+                if isinstance(topic, str) and topic.strip():
+                    self._topic = normalize_phrase(topic, max_len=120)
+                if "streak_days" in mission:
+                    self._streak_days = max(self._streak_days, int(mission.get("streak_days") or 0))
+            if isinstance(cards, list) and cards:
+                custom: list[dict[str, Any]] = []
+                mastered: set[str] = set()
+                default_ids = {c["id"] for c in DEFAULT_FLASHCARDS}
+                for item in cards:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    cid = str(item["id"])
+                    if item.get("mastered"):
+                        mastered.add(cid)
+                    if cid not in default_ids:
+                        custom.append(
+                            {
+                                "id": cid,
+                                "chinglish": str(item.get("chinglish") or item.get("user_said") or ""),
+                                "native": str(item.get("native") or item.get("native_way") or ""),
+                                "tip": str(item.get("tip") or item.get("reason") or ""),
+                            }
+                        )
+                self._custom_cards = custom[:50]
+                self._mastered_ids = mastered
+            self._server_synced = True
+            self._save_persisted_locked()
+        return True
+
+    def enter_session(self, session_mode: str = "audio") -> dict[str, Any]:
+        sm = str(session_mode or "audio").strip().lower()
+        if sm not in ("audio", "omni"):
+            sm = "audio"
+        label = "Omni" if sm == "omni" else "Audio"
+        with self._lock:
+            self._mode = "session"
+            self._session_mode = sm
+            self._session_phase = "connecting"
+            self._session_started_at = time.monotonic()
+            self._mood = "sleepy"
+            self._phrase = f"Waking up... ({label})"
+            self._mood_revert_at = None
+            self._revert_mood = None
+            self._revert_phrase = None
+            self._mood_updated_at = time.time()
+            return {"ok": True, "mode": self._mode, "session_mode": sm, "session_phase": "connecting"}
+
+    def mark_session_active(self) -> dict[str, Any]:
+        with self._lock:
+            if self._mode != "session":
+                return {"ok": False, "mode": self._mode}
+            self._session_phase = "active"
+            self._mood = "hug"
+            self._phrase = DEFAULT_MOOD_PHRASES["hug"]
+            self._mood_revert_at = None
+            self._revert_mood = None
+            self._revert_phrase = None
+            self._mood_updated_at = time.time()
+            return {"ok": True, "session_phase": "active", "mood": self._mood}
+
+    def exit_session(self, error: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._mode = "desk"
+            self._session_mode = ""
+            self._session_phase = ""
+            self._session_started_at = 0.0
+            if error:
+                self._mood = "cry"
+                self._phrase = normalize_phrase(error, max_len=36)
+                self._mood_revert_at = time.monotonic() + 3.0
+                self._revert_mood = "happy"
+                self._revert_phrase = "Tap for a quick flashcard"
+            elif self._mood != "thanks":
+                self._mood = "happy"
+                self._phrase = "Tap for a quick flashcard"
+                self._mood_revert_at = None
+                self._revert_mood = None
+                self._revert_phrase = None
+            self._mood_updated_at = time.time()
+            return {"ok": True, "mode": self._mode, "mood": self._mood}
 
     def set_mood(
         self,
@@ -314,15 +421,13 @@ class MokuState:
                 self._card_index = (idx + 1) % len(cards)
             self._mode = "desk"
             self._save_persisted_locked()
-            revert_mood = "happy"
-            revert_phrase = "Tap for a quick flashcard"
             self._mood = "cheer"
             self._phrase = "Nailed it! +1"
             self._mood_updated_at = time.time()
             self._mood_revert_at = time.monotonic() + 2.5
-            self._revert_mood = revert_mood
-            self._revert_phrase = revert_phrase
-            return {
+            self._revert_mood = "happy"
+            self._revert_phrase = "Tap for a quick flashcard"
+            result = {
                 "ok": True,
                 "mastered_id": mastered_id,
                 "mastered_count": sum(1 for c in self._build_cards_locked() if c["mastered"]),
@@ -330,8 +435,30 @@ class MokuState:
                 "phrase": self._phrase,
                 "mode": self._mode,
             }
+        if mastered_id and self.server_client is not None:
+            threading.Thread(
+                target=lambda: self.server_client.mark_mastered(mastered_id, True),
+                daemon=True,
+            ).start()
+        return result
 
     def get_today_mission(self) -> dict[str, Any]:
+        if self.server_client is not None and getattr(self.server_client, "configured", False):
+            remote = self.server_client.fetch_mission()
+            if isinstance(remote, dict) and remote.get("ok"):
+                with self._lock:
+                    if remote.get("topic"):
+                        self._topic = normalize_phrase(remote["topic"], max_len=120)
+                    if "streak_days" in remote:
+                        self._streak_days = max(self._streak_days, int(remote.get("streak_days") or 0))
+                    self._server_synced = True
+                return {
+                    "ok": True,
+                    "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=120),
+                    "streak_days": int(remote.get("streak_days") or self._streak_days),
+                    "pending_cards": int(remote.get("pending_cards") or 0),
+                    "review_cards": list(remote.get("review_cards") or [])[:2],
+                }
         with self._lock:
             cards = self._build_cards_locked()
             unmastered = [c for c in cards if not c["mastered"]]
@@ -388,13 +515,22 @@ class MokuState:
             self._revert_mood = None
             self._revert_phrase = None
             self._mood_updated_at = time.time()
-            return {
-                "ok": True,
-                "tip_id": tip_id,
-                "saved": True,
-                "mood": self._mood,
-                "phrase": self._phrase,
-            }
+
+        synced = False
+        if self.server_client is not None and getattr(self.server_client, "configured", False):
+            resp = self.server_client.push_tip(said, native, why)
+            synced = bool(resp and resp.get("ok"))
+            with self._lock:
+                self._server_synced = synced
+
+        return {
+            "ok": True,
+            "tip_id": tip_id,
+            "saved": True,
+            "synced": synced,
+            "mood": self._mood,
+            "phrase": self._phrase,
+        }
 
     def finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any]:
         clean_summary = normalize_phrase(summary, max_len=160)
@@ -426,14 +562,29 @@ class MokuState:
             self._revert_mood = None
             self._revert_phrase = None
             self._mood_updated_at = time.time()
-            return {
-                "ok": True,
-                "streak_days": self._streak_days,
-                "sessions_count": self._sessions_count,
-                "mode": clean_mode,
-                "mood": self._mood,
-                "phrase": self._phrase,
-            }
+            streak_days = self._streak_days
+            sessions_count = self._sessions_count
+
+        synced = False
+        if self.server_client is not None and getattr(self.server_client, "configured", False):
+            resp = self.server_client.push_finish_session(clean_summary, clean_mode)
+            synced = bool(resp and resp.get("ok"))
+            if synced and "streak_days" in resp:
+                with self._lock:
+                    self._streak_days = max(self._streak_days, int(resp["streak_days"] or 0))
+                    streak_days = self._streak_days
+                    self._server_synced = True
+                    self._save_persisted_locked()
+
+        return {
+            "ok": True,
+            "streak_days": streak_days,
+            "sessions_count": sessions_count,
+            "mode": clean_mode,
+            "synced": synced,
+            "mood": self._mood,
+            "phrase": self._phrase,
+        }
 
     def record_frame_fps(self, fps: float) -> None:
         with self._lock:
@@ -446,11 +597,16 @@ class MokuState:
             current = dict(cards[idx]) if cards else None
             mastered_count = sum(1 for c in cards if c["mastered"])
             pending_count = len(cards) - mastered_count
+            elapsed = round(max(0.0, time.monotonic() - self._session_started_at), 1) if self._session_started_at else 0.0
+            srv_url = getattr(self.server_client, "server_url", "") if self.server_client is not None else ""
             return {
                 "ok": True,
                 "mood": self._mood,
                 "phrase": self._phrase,
                 "mode": self._mode,
+                "session_mode": self._session_mode,
+                "session_phase": self._session_phase,
+                "session_elapsed_s": elapsed,
                 "mood_updated_at": round(self._mood_updated_at, 3),
                 "fps": self._fps,
                 "uptime_s": round(time.monotonic() - self.started_at, 1),
@@ -464,4 +620,6 @@ class MokuState:
                 "pending_count": pending_count,
                 "current_card": current,
                 "topic": self._topic,
+                "server_synced": self._server_synced,
+                "server_url": srv_url,
             }

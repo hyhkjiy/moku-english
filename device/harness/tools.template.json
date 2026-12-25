@@ -1,0 +1,96 @@
+[
+  {
+    "name": "set_moku_mood",
+    "description": "Switch Moku's animated face and short English bubble phrase on the PineaCAM screen immediately.",
+    "url": "http://127.0.0.1:18790/tools/set_moku_mood",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mood": {
+          "type": "string",
+          "enum": [
+            "happy",
+            "cheer",
+            "ok",
+            "blush",
+            "sorry",
+            "cry",
+            "angry",
+            "hug",
+            "thanks",
+            "sleepy",
+            "melt"
+          ]
+        },
+        "phrase": {
+          "type": "string",
+          "description": "Optional short English phrase shown below Moku (<= 32 chars)."
+        }
+      },
+      "required": ["mood"]
+    },
+    "foreground": true,
+    "background": false,
+    "timeoutSeconds": 3
+  },
+  {
+    "name": "get_today_mission",
+    "description": "Fetch today's English speaking topic, up to 2 review expressions, and the user's current streak days.",
+    "url": "http://127.0.0.1:18790/tools/get_today_mission",
+    "parameters": {
+      "type": "object",
+      "properties": {}
+    },
+    "foreground": true,
+    "background": true,
+    "timeoutSeconds": 6
+  },
+  {
+    "name": "log_english_tip",
+    "description": "Record a Chinglish or awkward expression along with a more natural native English way to say it.",
+    "url": "http://127.0.0.1:18790/tools/log_english_tip",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "user_said": {
+          "type": "string",
+          "description": "What the user originally said."
+        },
+        "native_way": {
+          "type": "string",
+          "description": "More natural native English phrasing."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Short Chinese explanation (<= 40 chars)."
+        }
+      },
+      "required": ["user_said", "native_way"]
+    },
+    "foreground": true,
+    "background": true,
+    "timeoutSeconds": 5
+  },
+  {
+    "name": "finish_session",
+    "description": "Complete today's speaking session, increment the streak, and save the recap to the review notebook.",
+    "url": "http://127.0.0.1:18790/tools/finish_session",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "Brief summary of what was practiced (<= 120 chars)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["audio", "omni"]
+        }
+      },
+      "required": ["summary"]
+    },
+    "foreground": true,
+    "background": true,
+    "timeoutSeconds": 6
+  }
+]

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Safely build an O5 Harness config for Moku English from config.example.json."""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_BASE = Path("/maixapp/modelbest/current/apps/map_omni_cam2/config.example.json")
+DEFAULT_INHERIT = Path("/root/o5_config.json")
+DEFAULT_OUT = Path("/root/.config/moku_english/o5_moku_config.json")
+DEFAULT_LOG = "/root/.config/moku_english/o5_harness.log"
+DEFAULT_PROMPT = SCRIPT_DIR / "task_prompt.txt"
+DEFAULT_TOOLS = SCRIPT_DIR / "tools.template.json"
+
+
+def _o5_running() -> bool:
+    try:
+        out = subprocess.check_output(["pgrep", "-f", "[o]5-harness-rs"], stderr=subprocess.DEVNULL)
+        return bool(out.strip())
+    except Exception:
+        return False
+
+
+def build_config(
+    base_cfg: dict[str, Any],
+    task_prompt: str,
+    tools: list[dict[str, Any]],
+    inherit_cfg: dict[str, Any] | None = None,
+    volume: int = 14,
+    mode: str = "audio",
+    bridge_url: str = "http://127.0.0.1:18790",
+    log_file: str = DEFAULT_LOG,
+) -> dict[str, Any]:
+    cfg = copy.deepcopy(base_cfg)
+    fg = cfg.setdefault("foreground", {})
+    audio = cfg.setdefault("audio", {})
+    video = cfg.setdefault("video", {})
+    log_cfg = cfg.setdefault("log", {})
+    tools_cfg = cfg.setdefault("tools", {})
+    custom = tools_cfg.setdefault("custom", {})
+
+    # Inherit only credentials / endpoint / voice / network / device metadata.
+    if isinstance(inherit_cfg, dict):
+        infg = inherit_cfg.get("foreground") or {}
+        for key in ("apiKey", "endpoint", "voice"):
+            val = infg.get(key)
+            if isinstance(val, str) and val.strip():
+                fg[key] = val.strip()
+        for section in ("network", "device"):
+            if isinstance(inherit_cfg.get(section), dict):
+                cfg[section] = copy.deepcopy(inherit_cfg[section])
+
+    fg["mode"] = mode if mode in ("audio", "omni", "video") else "audio"
+    fg["autoStartSession"] = True
+    fg["taskPrompt"] = task_prompt.strip()
+
+    audio["outputVolume"] = max(0, min(100, int(volume)))
+    video["enabled"] = fg["mode"] != "audio"
+
+    log_cfg["file"] = log_file
+    if not log_cfg.get("level"):
+        log_cfg["level"] = "info"
+
+    base_bridge = bridge_url.rstrip("/")
+    patched_tools: list[dict[str, Any]] = []
+    for item in tools:
+        t = copy.deepcopy(item)
+        raw_url = str(t.get("url") or "")
+        if "/tools/" in raw_url:
+            suffix = raw_url.split("/tools/", 1)[1]
+            t["url"] = f"{base_bridge}/tools/{suffix}"
+        patched_tools.append(t)
+
+    custom["http"] = patched_tools
+    if not isinstance(custom.get("mcp"), list):
+        custom["mcp"] = []
+    return cfg
+
+
+def _redact(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if any(s in k.lower() for s in ("apikey", "token", "secret", "password")):
+                out[k] = "<REDACTED>" if v else ""
+            else:
+                out[k] = _redact(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact(x) for x in obj]
+    return obj
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Merge Moku English prompt & tools into an O5 Harness config.")
+    parser.add_argument("--base", type=Path, default=DEFAULT_BASE)
+    parser.add_argument("--inherit", type=Path, default=DEFAULT_INHERIT)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--prompt", type=Path, default=DEFAULT_PROMPT)
+    parser.add_argument("--tools", type=Path, default=DEFAULT_TOOLS)
+    parser.add_argument("--volume", type=int, default=14)
+    parser.add_argument("--mode", choices=("audio", "omni"), default="audio")
+    parser.add_argument("--bridge-url", default="http://127.0.0.1:18790")
+    parser.add_argument("--log-file", default=DEFAULT_LOG)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    out_resolved = args.out.resolve()
+    if out_resolved == Path("/root/o5_config.json").resolve() and _o5_running():
+        print("[ERROR] Refusing to overwrite /root/o5_config.json while o5-harness-rs is running.", file=sys.stderr)
+        return 2
+
+    if not args.base.is_file():
+        print(f"[ERROR] Base config not found: {args.base}", file=sys.stderr)
+        return 1
+
+    base_cfg = json.loads(args.base.read_text(encoding="utf-8"))
+    inherit_cfg = None
+    if args.inherit and args.inherit.is_file():
+        try:
+            inherit_cfg = json.loads(args.inherit.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[WARN] Could not parse inherit config {args.inherit}: {exc}", file=sys.stderr)
+
+    prompt_text = args.prompt.read_text(encoding="utf-8")
+    tools_list = json.loads(args.tools.read_text(encoding="utf-8"))
+    merged = build_config(
+        base_cfg=base_cfg,
+        task_prompt=prompt_text,
+        tools=tools_list,
+        inherit_cfg=inherit_cfg,
+        volume=args.volume,
+        mode=args.mode,
+        bridge_url=args.bridge_url,
+        log_file=args.log_file,
+    )
+
+    if args.dry_run:
+        print(json.dumps(_redact(merged), ensure_ascii=False, indent=2))
+        return 0
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.out.with_name(args.out.name + ".tmp")
+    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, args.out)
+    print(
+        f"[OK] wrote {args.out} "
+        f"(mode={merged['foreground']['mode']}, volume={merged['audio']['outputVolume']}, "
+        f"tools={len(merged['tools']['custom']['http'])})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
