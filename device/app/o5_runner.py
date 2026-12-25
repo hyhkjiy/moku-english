@@ -33,10 +33,14 @@ SPEED_DIRECTIVES = {
     "fast": "Speaking pace: FAST (1.2x). Speak briskly and naturally like a native friend in casual conversation.",
 }
 _PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
+_CARD_PRACTICE_RE = re.compile(r"\n*\[CARD_PRACTICE\].*?\[/CARD_PRACTICE\]\s*", re.DOTALL)
 _AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
 DEFAULT_VOLUME_SCALE = 0.3
-MAX_O5_OUTPUT_VOLUME = 30
+MIN_O5_OUTPUT_VOLUME = 10
+MAX_O5_OUTPUT_VOLUME = 20
 DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
+DEFAULT_GATE_TAIL_MS = 350
+DEFAULT_ALSA_MAX_GAIN = 15
 _HWREF_DB_RE = re.compile(r"mic=(-?\d+(?:\.\d+)?)\s+out=(-?\d+(?:\.\d+)?)\s+dbfs", re.IGNORECASE)
 _REF_ACTIVE_RE = re.compile(r"ref_active=(\d+)%", re.IGNORECASE)
 _DOWN_KB_RE = re.compile(r"下行\s*(\d+(?:\.\d+)?)\s*kb/s", re.IGNORECASE)
@@ -50,6 +54,37 @@ def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
         key = "normal"
     cleaned = _PACE_BLOCK_RE.sub("", str(prompt or "")).strip()
     block = f"[SPEAKING_PACE]\n{SPEED_DIRECTIVES[key]}\n[/SPEAKING_PACE]"
+    return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def apply_card_practice_to_prompt(prompt: str, practice_card: dict[str, Any] | None = None) -> str:
+    """Replace, append, or strip the idempotent [CARD_PRACTICE] context block."""
+    cleaned = _CARD_PRACTICE_RE.sub("", str(prompt or "")).strip()
+    if not practice_card or not str(practice_card.get("term") or practice_card.get("native") or "").strip():
+        return cleaned
+    term = str(practice_card.get("term") or practice_card.get("native") or "").strip()
+    meaning_zh = str(practice_card.get("meaning_zh") or practice_card.get("tip") or "").strip()
+    context = str(practice_card.get("context") or practice_card.get("chinglish") or "").strip()
+    excerpt = practice_card.get("excerpt") or []
+    lines = [
+        "[CARD_PRACTICE]",
+        f'The user tapped a flashcard to practice this expression with you RIGHT NOW: "{term}".',
+    ]
+    if meaning_zh:
+        lines.append(f"Chinese meaning (for your reference only, keep speaking English): {meaning_zh}")
+    if context:
+        lines.append(f'Original sentence/situation from your earlier chat: "{context}"')
+    if isinstance(excerpt, list) and excerpt:
+        snippets = " | ".join(str(x).strip() for x in excerpt[:2] if str(x).strip())
+        if snippets:
+            lines.append(f"Recent chat excerpt: {snippets}")
+    lines.append(
+        "Opening rule: start immediately by warmly revisiting that previous chat moment and "
+        "inviting the user to use the target phrase in a natural 1–2 sentence English turn. "
+        "Do NOT switch to a random topic until the user has practiced this phrase at least twice."
+    )
+    lines.append("[/CARD_PRACTICE]")
+    block = "\n".join(lines)
     return f"{cleaned}\n\n{block}" if cleaned else block
 
 
@@ -132,6 +167,7 @@ def map_ui_volume_to_o5(
     ui_volume: int,
     scale: float = DEFAULT_VOLUME_SCALE,
     max_output: int = MAX_O5_OUTPUT_VOLUME,
+    min_output: int = MIN_O5_OUTPUT_VOLUME,
 ) -> int:
     """Map UI/system volume (0-100) into O5 Harness AEC-safe outputVolume range."""
     v = max(0, min(100, int(ui_volume)))
@@ -142,7 +178,7 @@ def map_ui_volume_to_o5(
     except (TypeError, ValueError):
         s_val = DEFAULT_VOLUME_SCALE
     s = s_val if (0.0 < s_val <= 1.0) else DEFAULT_VOLUME_SCALE
-    return max(1, min(int(max_output), int(round(v * s))))
+    return max(int(min_output), min(int(max_output), int(round(v * s))))
 
 
 def find_o5_harness_dir(candidates: list[Path] | None = None) -> Path | None:
@@ -236,37 +272,56 @@ class O5Runner:
                 "o5_output_volume": map_ui_volume_to_o5(sys_vol, scale=vol_scale),
             }
 
-    def _sync_config_volume(self, cfg_path: Path, explicit_volume: int | None = None, speed: str | None = None) -> int | None:
+    def _sync_config_volume(
+        self,
+        cfg_path: Path,
+        explicit_volume: int | None = None,
+        speed: str | None = None,
+        practice_card: dict[str, Any] | None = None,
+        update_practice_card: bool = False,
+    ) -> int | None:
         if not cfg_path.is_file():
             return None
         try:
-            ui_vol = (
-                max(0, min(100, int(explicit_volume)))
-                if explicit_volume is not None
-                else read_system_volume(self.system_configs_path, fallback=65)
-            )
-            vol_scale = read_system_volume_scale(self.system_configs_path)
-            o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
             changed = False
-            audio_sec = data.setdefault("audio", {})
-            if audio_sec.get("outputVolume") != o5_vol:
-                audio_sec["outputVolume"] = o5_vol
-                changed = True
-            for k, v in (
-                ("echoCancel", True),
-                ("residualEchoGuard", True),
-                ("micDuckWhilePlaying", DEFAULT_MIC_DUCK_WHILE_PLAYING),
-                ("micGateWhilePlaying", False),
-            ):
-                if audio_sec.get(k) != v:
-                    audio_sec[k] = v
+            o5_vol: int | None = None
+            if explicit_volume is not None or self.follow_system_volume:
+                ui_vol = (
+                    max(0, min(100, int(explicit_volume)))
+                    if explicit_volume is not None
+                    else read_system_volume(self.system_configs_path, fallback=65)
+                )
+                vol_scale = read_system_volume_scale(self.system_configs_path)
+                o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
+                audio_sec = data.setdefault("audio", {})
+                if audio_sec.get("outputVolume") != o5_vol:
+                    audio_sec["outputVolume"] = o5_vol
                     changed = True
-            if speed is not None:
+                for k, v in (
+                    ("echoCancel", True),
+                    ("micGateWhilePlaying", True),
+                    ("gateTailMs", DEFAULT_GATE_TAIL_MS),
+                    ("residualEchoGuard", True),
+                    ("micDuckWhilePlaying", DEFAULT_MIC_DUCK_WHILE_PLAYING),
+                    ("echoTrace", True),
+                ):
+                    if audio_sec.get(k) != v:
+                        audio_sec[k] = v
+                        changed = True
+                log_sec = data.setdefault("log", {})
+                if log_sec.get("level") != "debug":
+                    log_sec["level"] = "debug"
+                    changed = True
+            if speed is not None or update_practice_card:
                 fg_sec = data.setdefault("foreground", {})
-                updated_prompt = apply_speed_to_prompt(fg_sec.get("taskPrompt", ""), speed)
+                updated_prompt = str(fg_sec.get("taskPrompt", ""))
+                if speed is not None:
+                    updated_prompt = apply_speed_to_prompt(updated_prompt, speed)
+                if update_practice_card:
+                    updated_prompt = apply_card_practice_to_prompt(updated_prompt, practice_card)
                 if fg_sec.get("taskPrompt") != updated_prompt:
                     fg_sec["taskPrompt"] = updated_prompt
                     changed = True
@@ -292,7 +347,15 @@ class O5Runner:
             ).decode("utf-8", errors="ignore")
             match = _AMIXER_VAL_RE.search(out)
             if match:
-                self._alsa_base_gain = max(0, min(120, int(match.group(1))))
+                measured_gain = max(0, min(120, int(match.group(1))))
+                self._alsa_base_gain = min(DEFAULT_ALSA_MAX_GAIN, measured_gain)
+                if measured_gain > DEFAULT_ALSA_MAX_GAIN:
+                    for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
+                        subprocess.run(
+                            ["amixer", "-q", "cset", f"name={ctrl}", str(self._alsa_base_gain)],
+                            stderr=subprocess.DEVNULL,
+                            timeout=2,
+                        )
         except Exception:
             pass
 
@@ -320,7 +383,13 @@ class O5Runner:
                 if vol <= 0:
                     subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "on"], stderr=subprocess.DEVNULL, timeout=2)
                 else:
-                    target_gain = max(0, min(24, self._alsa_base_gain + round((vol - self._session_start_volume) * 0.2)))
+                    target_gain = max(
+                        0,
+                        min(
+                            self._alsa_base_gain,
+                            self._alsa_base_gain + round((vol - self._session_start_volume) * 0.15),
+                        ),
+                    )
                     subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
                     for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
                         subprocess.run(
@@ -420,11 +489,13 @@ class O5Runner:
         marked_active = False
         self._log_read_pos = 0
         self._last_spoken_ts = 0.0
+        self._prev_turn_ts = started_at
         self._turn_interrupted = True
         while not self._stop_event.is_set():
             if proc.poll() is not None:
                 if not self._stop_event.is_set():
                     rc = proc.returncode
+                    self.state.flush_session_log(self._active_mode or "audio")
                     self.state.set_voice_level(0.0)
                     self.state.exit_session(error=f"O5 exited ({rc})" if rc else None)
                 return
@@ -439,7 +510,15 @@ class O5Runner:
                     spoken = m_say.group(1).strip()
                     if spoken:
                         append = (not self._turn_interrupted) and (now_mono - self._last_spoken_ts <= 1.5)
+                        gap_s = max(0.0, now_mono - self._prev_turn_ts)
                         self.state.set_spoken_text(spoken, append=append)
+                        self.state.record_chat_turn(
+                            "moku",
+                            spoken,
+                            gap_s=gap_s,
+                            interrupted=bool(self._turn_interrupted and self._last_spoken_ts > 0.0),
+                        )
+                        self._prev_turn_ts = now_mono
                         self._last_spoken_ts = now_mono
                         self._turn_interrupted = False
                 if "播放通道就绪" in ln:
@@ -473,6 +552,7 @@ class O5Runner:
         mode: str = "audio",
         config_path: str | Path | None = None,
         log_path: str | Path | None = None,
+        practice_card: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_mode = str(mode or "audio").strip().lower()
         if clean_mode not in ("audio", "omni"):
@@ -489,12 +569,28 @@ class O5Runner:
             except OSError:
                 pass
 
-        if config_path is None and self.follow_system_volume and cfg.is_file():
-            live_vol = read_system_volume(self.system_configs_path, fallback=int(self.state.snapshot().get("volume", 65)))
-            self.state.set_volume(live_vol)
+        enriched_card = self.state.set_practice_card(practice_card)
+        if config_path is None and cfg.is_file():
             cur_speed = str(self.state.snapshot().get("speed") or "normal")
-            self._sync_config_volume(cfg, explicit_volume=live_vol, speed=cur_speed)
-            self._capture_alsa_baseline()
+            if self.follow_system_volume:
+                live_vol = read_system_volume(self.system_configs_path, fallback=int(self.state.snapshot().get("volume", 65)))
+                self.state.set_volume(live_vol)
+                self._sync_config_volume(
+                    cfg,
+                    explicit_volume=live_vol,
+                    speed=cur_speed,
+                    practice_card=enriched_card,
+                    update_practice_card=True,
+                )
+                self._capture_alsa_baseline()
+            else:
+                self._sync_config_volume(
+                    cfg,
+                    explicit_volume=None,
+                    speed=cur_speed,
+                    practice_card=enriched_card,
+                    update_practice_card=True,
+                )
 
         if self._command_override is not None:
             cmd = [*self._command_override, "--headless", "--mode", clean_mode, "--config", str(cfg), "--log-file", str(log)]
@@ -551,6 +647,7 @@ class O5Runner:
             self._stop_event = threading.Event()
             started_at = time.monotonic()
             self.state.enter_session(clean_mode)
+            self.state.begin_session_log(clean_mode)
             self._watch_thread = threading.Thread(
                 target=self._watch_loop,
                 args=(proc, log, stderr_log, started_at),
@@ -566,6 +663,7 @@ class O5Runner:
             proc = self._proc
             watcher = self._watch_thread
             stop_ev = self._stop_event
+            prev_mode = self._active_mode or "audio"
             self._proc = None
             self._watch_thread = None
             self._active_mode = ""
@@ -617,5 +715,6 @@ class O5Runner:
             except Exception:
                 pass
         if was_running or self.state.snapshot().get("mode") == "session":
+            self.state.flush_session_log(prev_mode)
             self.state.exit_session()
         return {"ok": True, "stopped": was_running}

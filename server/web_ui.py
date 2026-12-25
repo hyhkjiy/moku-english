@@ -67,10 +67,11 @@ def render_index_html() -> str:
   .btn.primary { background: var(--flame); color: #fff; border-color: var(--flame); }
   .btn.sage { background: var(--sage); color: #fff; border-color: var(--sage); }
   .btn.small { padding: 5px 10px; font-size: 12px; }
-  input[type="text"] {
+  input[type="text"], select {
     border: 1px solid var(--border); background: var(--card); color: var(--ink);
-    padding: 9px 12px; border-radius: 8px; font-size: 14px; flex: 1; min-width: 160px;
+    padding: 9px 12px; border-radius: 8px; font-size: 14px;
   }
+  input[type="text"] { flex: 1; min-width: 160px; }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); font-size: 14px; vertical-align: top; }
   th { background: var(--surface); font-size: 12px; color: var(--muted); font-weight: 600; }
@@ -139,26 +140,41 @@ def render_index_html() -> str:
       <div class="vault-list" id="vault-files"><span class="muted">暂无导出文件</span></div>
     </div>
 
-    <h2>中式英语纠错本</h2>
+    <h2>最近聊天生词与纠错本</h2>
     <div class="card form-card" style="margin-bottom:12px;">
       <form id="tip-form" class="row">
-        <input type="text" id="tip-said" placeholder="你说的 (e.g. Open the light)" required>
-        <input type="text" id="tip-native" placeholder="地道表达 (e.g. Turn on the light)" required>
-        <input type="text" id="tip-reason" placeholder="简短原因（可选）">
+        <select id="tip-kind" aria-label="卡片类型">
+          <option value="vocab">生词短语</option>
+          <option value="stuck">卡壳表达</option>
+          <option value="chinglish">中式纠错</option>
+        </select>
+        <input type="text" id="tip-native" placeholder="单词 / 短语 / 地道表达 (e.g. pick-me-up)" required>
+        <input type="text" id="tip-reason" placeholder="简短中文解释 (e.g. 提神饮品)">
+        <input type="text" id="tip-said" placeholder="聊天原句 / 原话（可选）">
         <button type="submit" class="btn primary">添加闪卡</button>
       </form>
     </div>
     <table>
       <thead>
         <tr>
-          <th style="width:27%;">你说的 (Chinglish)</th>
-          <th style="width:29%;">地道表达 (Native)</th>
-          <th>解析</th>
-          <th style="width:120px;">状态</th>
+          <th style="width:78px;">类型</th>
+          <th style="width:24%;">单词 / 地道表达</th>
+          <th style="width:26%;">中文解释</th>
+          <th>聊天情境 / 原话</th>
+          <th style="width:110px;">状态</th>
         </tr>
       </thead>
       <tbody id="tips-body"></tbody>
     </table>
+
+    <h2>最近聊天归档（按日期保留，按需查询）</h2>
+    <div class="card form-card" style="margin-bottom:12px;">
+      <form id="chatlog-form" class="row">
+        <input type="text" id="chatlog-q" placeholder="搜索最近聊天关键词（留空显示最近归档，如 coffee / decaf）">
+        <button type="submit" class="btn">按需查询</button>
+      </form>
+    </div>
+    <div id="chatlogs-list"><div class="card muted">暂无聊天归档记录。</div></div>
 
     <h2>历史会话复盘</h2>
     <div id="sessions-list"><div class="card muted">还没有会话记录，在板子上完成一次对话后会自动写入这里和 Obsidian vault。</div></div>
@@ -268,18 +284,27 @@ async function loadReviews() {
     : '<span class="muted">暂无导出文件</span>';
 
   const tips = data.tips || [];
-  $("#tips-body").innerHTML = tips.map(t => `
+  const kindMeta = (k) => {
+    if (k === "vocab") return { label: "生词", cls: "" };
+    if (k === "stuck") return { label: "卡壳", cls: "muted" };
+    return { label: "纠错", cls: "muted" };
+  };
+  $("#tips-body").innerHTML = tips.map(t => {
+    const km = kindMeta(t.kind || "chinglish");
+    return `
     <tr>
-      <td>${esc(t.user_said)}</td>
-      <td><strong>${esc(t.native_way)}</strong></td>
-      <td class="muted">${esc(t.reason)}</td>
+      <td><span class="badge ${km.cls}">${km.label}</span></td>
+      <td><strong>${esc(t.term || t.native_way)}</strong></td>
+      <td>${esc(t.meaning_zh || t.reason)}</td>
+      <td class="muted">${esc(t.context || t.user_said)}</td>
       <td>
         <button class="btn small ${t.mastered ? 'sage' : ''}" data-master="${esc(t.id)}" data-next="${t.mastered ? '0' : '1'}">
           ${t.mastered ? '已掌握' : '标记掌握'}
         </button>
       </td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 
   document.querySelectorAll("[data-master]").forEach(btn => {
     btn.onclick = async () => {
@@ -343,19 +368,60 @@ async function loadPairing() {
   $("#pair-json").textContent = JSON.stringify(data.payload || {}, null, 2);
 }
 
+async function loadChatLogs(q = "") {
+  const qs = new URLSearchParams({ days: "14", limit: "8" });
+  if (q.trim()) qs.set("q", q.trim());
+  const data = await api("/api/chat_logs?" + qs.toString());
+  const logs = data.logs || [];
+  $("#chatlogs-list").innerHTML = logs.length
+    ? logs.map(l => {
+      const turns = (l.matched_turns && l.matched_turns.length ? l.matched_turns : (l.turns || [])).slice(-6);
+      const turnsHtml = turns.map(t => `
+        <div style="margin-top:4px;font-size:13px;">
+          <span class="muted">[${esc(t.speaker || "moku")}]</span> ${esc(t.text)}
+        </div>
+      `).join("");
+      return `
+        <div class="card session-item">
+          <div class="row" style="justify-content:space-between;">
+            <div>
+              <span class="badge muted">${esc(l.log_date)}</span>
+              <span class="badge muted" style="margin-left:4px;">${esc(l.mode)}</span>
+              <strong style="margin-left:6px;">${esc(l.topic || l.session_key)}</strong>
+            </div>
+            <span class="muted">${(l.turns || []).length} 句</span>
+          </div>
+          <div style="margin-top:6px;">${turnsHtml}</div>
+        </div>
+      `;
+    }).join("")
+    : '<div class="card muted">未找到匹配的聊天归档记录。</div>';
+}
+
 document.querySelectorAll("nav button").forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
     $("#tab-" + btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "review") loadReviews().catch(e => toast(e.message));
+    if (btn.dataset.tab === "review") {
+      loadReviews().catch(e => toast(e.message));
+      loadChatLogs($("#chatlog-q").value || "").catch(() => {});
+    }
     if (btn.dataset.tab === "topics") loadTopics(false).catch(e => toast(e.message));
     if (btn.dataset.tab === "pairing") loadPairing().catch(e => toast(e.message));
   };
 });
 
-$("#btn-refresh-review").onclick = () => loadReviews().then(() => toast("已刷新")).catch(e => toast(e.message));
+$("#btn-refresh-review").onclick = () => {
+  Promise.all([loadReviews(), loadChatLogs($("#chatlog-q").value || "")])
+    .then(() => toast("已刷新"))
+    .catch(e => toast(e.message));
+};
+$("#chatlog-form").onsubmit = (ev) => {
+  ev.preventDefault();
+  loadChatLogs($("#chatlog-q").value || "").then(() => toast("已更新聊天归档")).catch(e => toast(e.message));
+};
 $("#btn-fetch-hn").onclick = () => {
   toast("正在拉取 Hacker News...");
   loadTopics(true).then(() => toast("已更新 HN 话题")).catch(e => toast(e.message));
@@ -363,16 +429,30 @@ $("#btn-fetch-hn").onclick = () => {
 $("#tip-form").onsubmit = async (ev) => {
   ev.preventDefault();
   try {
-    await api("/api/tips", {
-      method: "POST",
-      body: JSON.stringify({
-        user_said: $("#tip-said").value,
-        native_way: $("#tip-native").value,
-        reason: $("#tip-reason").value
-      })
-    });
+    const kind = $("#tip-kind").value;
+    if (kind === "chinglish") {
+      await api("/api/tips", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "chinglish",
+          user_said: $("#tip-said").value || "来自手动记录",
+          native_way: $("#tip-native").value,
+          reason: $("#tip-reason").value
+        })
+      });
+    } else {
+      await api("/api/vocab_cards", {
+        method: "POST",
+        body: JSON.stringify({
+          kind,
+          term: $("#tip-native").value,
+          meaning_zh: $("#tip-reason").value || "待补充中文解释",
+          context: $("#tip-said").value
+        })
+      });
+    }
     $("#tip-said").value = ""; $("#tip-native").value = ""; $("#tip-reason").value = "";
-    toast("已添加到纠错本和 Obsidian");
+    toast("已添加到闪卡和 Obsidian");
     loadReviews();
   } catch (e) { toast(e.message); }
 };
@@ -405,6 +485,7 @@ $("#btn-save-token").onclick = () => {
 };
 
 loadReviews().catch(() => {});
+loadChatLogs("").catch(() => {});
 </script>
 </body>
 </html>

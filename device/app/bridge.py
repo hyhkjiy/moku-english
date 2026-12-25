@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from state import MokuState, VALID_MODES, VALID_MOODS
 
@@ -34,6 +34,19 @@ def _encode_json(payload: dict[str, Any], max_bytes: int | None = None) -> bytes
     if max_bytes is None or len(raw) <= max_bytes:
         return raw
     trimmed = dict(payload)
+    if "entries" in trimmed and isinstance(trimmed["entries"], list):
+        while len(trimmed["entries"]) > 1:
+            trimmed["entries"] = trimmed["entries"][:-1]
+            raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+            if len(raw) <= max_bytes:
+                return raw
+    if "practice_card" in trimmed and isinstance(trimmed["practice_card"], dict):
+        pc = dict(trimmed["practice_card"])
+        pc.pop("excerpt", None)
+        trimmed["practice_card"] = pc
+        raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
+        if len(raw) <= max_bytes:
+            return raw
     if "review_cards" in trimmed and isinstance(trimmed["review_cards"], list):
         trimmed["review_cards"] = trimmed["review_cards"][:1]
         raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
@@ -132,6 +145,19 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                 snap["o5_running"] = bool(o5_runner.is_running()) if o5_runner is not None else False
                 self._send_json(200, snap)
                 return
+            if path == "/chat_logs":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    days = int(qs.get("days", ["14"])[0])
+                except ValueError:
+                    days = 14
+                try:
+                    limit = int(qs.get("limit", ["20"])[0])
+                except ValueError:
+                    limit = 20
+                q = str(qs.get("q", [""])[0] or "")
+                self._send_json(200, state.query_recent_chat_logs(days=days, limit=limit, query=q))
+                return
             self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
@@ -194,14 +220,52 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                 self._send_json(200, res, is_tool=True)
                 return
 
+            if path == "/tools/save_vocab_card":
+                term = args.get("term")
+                meaning_zh = args.get("meaning_zh")
+                context = args.get("context", "")
+                kind = args.get("kind", "vocab")
+                if not isinstance(term, str) or not isinstance(meaning_zh, str):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "term and meaning_zh must be strings"},
+                        is_tool=True,
+                    )
+                    return
+                try:
+                    res = state.save_vocab_card(term, meaning_zh, str(context or ""), kind=str(kind or "vocab"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
+                    return
+                self._send_json(200, res, is_tool=True)
+                return
+
+            if path == "/tools/get_recent_chats":
+                query = str(args.get("query") or "")
+                try:
+                    days = max(1, min(30, int(args.get("days") or 7)))
+                except (TypeError, ValueError):
+                    days = 7
+                try:
+                    limit = max(1, min(8, int(args.get("limit") or 5)))
+                except (TypeError, ValueError):
+                    limit = 5
+                self._send_json(200, state.query_recent_chat_logs(days=days, limit=limit, query=query), is_tool=True)
+                return
+
             if path == "/tools/finish_session":
                 summary = args.get("summary")
                 mode = args.get("mode", "audio")
+                missed_cards = args.get("missed_cards")
                 if not isinstance(summary, str):
                     self._send_json(400, {"ok": False, "error": "summary must be a string"}, is_tool=True)
                     return
                 try:
-                    res = state.finish_session(summary, str(mode or "audio"))
+                    res = state.finish_session(
+                        summary,
+                        str(mode or "audio"),
+                        missed_cards=missed_cards if isinstance(missed_cards, list) else None,
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
                     return
@@ -223,6 +287,18 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                     self._send_json(200, state.cycle_mood())
                 elif action == "poke":
                     self._send_json(200, state.trigger_poke())
+                elif action == "trigger_capture_fx":
+                    self._send_json(200, state.trigger_card_capture(str(args.get("term") or "")))
+                elif action == "practice_current_card":
+                    if o5_runner is None:
+                        self._send_json(503, {"ok": False, "error": "O5 runner unavailable"})
+                        return
+                    card = state.current_flashcard()
+                    res = o5_runner.start(
+                        mode=str(args.get("mode") or "audio"),
+                        practice_card=card,
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
                 elif action == "open_controls":
                     self._send_json(200, state.open_controls())
                 elif action == "close_controls":

@@ -149,17 +149,92 @@ class DeviceServerClient:
         except Exception:
             return None
 
+    def fetch_chat_logs(self, days: int = 7, limit: int = 6, query: str = "") -> list[dict[str, Any]] | None:
+        if not self.configured:
+            return None
+        try:
+            from urllib.parse import urlencode
+
+            params: dict[str, Any] = {"days": int(days), "limit": int(limit)}
+            if query and query.strip():
+                params["q"] = query.strip()
+            data = self._request_json("GET", f"/api/chat_logs?{urlencode(params)}")
+            logs = data.get("logs")
+            return logs if isinstance(logs, list) else None
+        except Exception:
+            return None
+
     def mark_mastered(self, card_id: str, mastered: bool = True) -> dict[str, Any] | None:
         return self._post_or_queue(f"/api/flashcards/{card_id}/master", {"mastered": bool(mastered)})
 
-    def push_tip(self, user_said: str, native_way: str, reason: str = "") -> dict[str, Any] | None:
+    def push_tip(
+        self,
+        user_said: str,
+        native_way: str,
+        reason: str = "",
+        kind: str = "chinglish",
+        source_session: str = "",
+    ) -> dict[str, Any] | None:
         return self._post_or_queue(
             "/api/tips",
-            {"user_said": user_said, "native_way": native_way, "reason": reason},
+            {
+                "user_said": user_said,
+                "native_way": native_way,
+                "reason": reason,
+                "kind": kind,
+                "source_session": source_session,
+            },
         )
 
-    def push_finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any] | None:
+    def push_vocab_card(
+        self,
+        term: str,
+        meaning_zh: str,
+        context: str = "",
+        kind: str = "vocab",
+        source_session: str = "",
+    ) -> dict[str, Any] | None:
         return self._post_or_queue(
-            "/api/sessions/finish",
-            {"summary": summary, "mode": mode},
+            "/api/vocab_cards",
+            {
+                "term": term,
+                "meaning_zh": meaning_zh,
+                "context": context,
+                "kind": kind,
+                "source_session": source_session,
+            },
         )
+
+    def push_chat_log(
+        self,
+        session_key: str,
+        mode: str,
+        turns: list[dict[str, Any]],
+        topic: str = "",
+        log_date: str = "",
+        cards_captured: int = 0,
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "session_key": session_key,
+            "mode": mode,
+            "turns": turns,
+            "topic": topic,
+            "cards_captured": int(cards_captured or 0),
+        }
+        if log_date:
+            payload["log_date"] = log_date
+        return self._post_or_queue("/api/chat_logs", payload)
+
+    def push_finish_session(
+        self,
+        summary: str,
+        mode: str = "audio",
+        missed_cards: list[dict[str, Any]] | None = None,
+        session_key: str = "",
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {"summary": summary, "mode": mode}
+        if missed_cards:
+            payload["missed_cards"] = missed_cards
+        if session_key:
+            payload["session_key"] = session_key
+        return self._post_or_queue("/api/sessions/finish", payload)

@@ -19,7 +19,7 @@ REPO_ROOT = SERVER_DIR.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from llm import generate_review_notes
+from llm import extract_vocab_cards_from_turns, generate_review_notes
 from storage import MokuStore
 from topics import fetch_hn_topics
 from web_ui import render_index_html
@@ -159,6 +159,31 @@ def _make_handler(
 
             threading.Thread(target=worker, daemon=True, name=f"llm-review-{session_id}").start()
 
+        def _spawn_vocab_extraction(self, session_key: str, turns: list[dict[str, Any]]) -> None:
+            if not llm_config.get("api_key") or not turns:
+                return
+
+            def worker() -> None:
+                cards = extract_vocab_cards_from_turns(
+                    turns=turns,
+                    base_url=llm_config.get("base_url", "https://api.modelbest.cn/v1"),
+                    api_key=llm_config.get("api_key", ""),
+                    model=llm_config.get("model", "MiniCPM5-15B-A2.5B"),
+                )
+                for c in cards[:3]:
+                    try:
+                        store.add_vocab_card(
+                            term=c["term"],
+                            meaning_zh=c["meaning_zh"],
+                            context=c.get("context", ""),
+                            kind=c.get("kind", "vocab"),
+                            source_session=session_key,
+                        )
+                    except ValueError:
+                        continue
+
+            threading.Thread(target=worker, daemon=True, name=f"llm-vocab-{session_key}").start()
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -187,6 +212,20 @@ def _make_handler(
 
             if path == "/api/reviews":
                 self._send_json(200, store.list_reviews())
+                return
+
+            if path == "/api/chat_logs":
+                try:
+                    days = int(qs.get("days", ["7"])[0])
+                except ValueError:
+                    days = 7
+                try:
+                    limit = int(qs.get("limit", ["8"])[0])
+                except ValueError:
+                    limit = 8
+                q = str(qs.get("q", [""])[0] or "")
+                logs = store.query_chat_logs(days=days, limit=limit, query=q)
+                self._send_json(200, {"ok": True, "logs": logs})
                 return
 
             if path == "/api/topics":
@@ -249,9 +288,11 @@ def _make_handler(
             if path == "/api/tips":
                 try:
                     tip = store.add_tip(
-                        str(body.get("user_said") or ""),
-                        str(body.get("native_way") or ""),
-                        str(body.get("reason") or ""),
+                        str(body.get("user_said") or body.get("context") or ""),
+                        str(body.get("native_way") or body.get("term") or ""),
+                        str(body.get("reason") or body.get("meaning_zh") or ""),
+                        kind=str(body.get("kind") or "chinglish"),
+                        source_session=str(body.get("source_session") or ""),
                     )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -259,7 +300,69 @@ def _make_handler(
                 self._send_json(200, {"ok": True, "tip": tip})
                 return
 
+            if path == "/api/vocab_cards":
+                try:
+                    card = store.add_vocab_card(
+                        term=str(body.get("term") or body.get("native_way") or ""),
+                        meaning_zh=str(body.get("meaning_zh") or body.get("reason") or ""),
+                        context=str(body.get("context") or body.get("user_said") or ""),
+                        kind=str(body.get("kind") or "vocab"),
+                        source_session=str(body.get("source_session") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "card": card})
+                return
+
+            if path == "/api/chat_logs":
+                turns = body.get("turns")
+                if not isinstance(turns, list):
+                    self._send_json(400, {"ok": False, "error": "turns must be a list"})
+                    return
+                try:
+                    entry = store.save_chat_log(
+                        session_key=str(body.get("session_key") or ""),
+                        mode=str(body.get("mode") or "audio"),
+                        turns=turns,
+                        topic=str(body.get("topic") or ""),
+                        log_date=str(body.get("log_date") or "") or None,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    captured = int(body.get("cards_captured") or 0)
+                except (TypeError, ValueError):
+                    captured = 0
+                if captured == 0 and entry.get("turns"):
+                    self._spawn_vocab_extraction(entry["session_key"], entry["turns"])
+                self._send_json(200, {"ok": True, "log": entry})
+                return
+
             if path == "/api/sessions/finish":
+                missed_saved: list[dict[str, Any]] = []
+                missed_raw = body.get("missed_cards")
+                if isinstance(missed_raw, list):
+                    src_sess = str(body.get("session_key") or "")
+                    for item in missed_raw[:3]:
+                        if not isinstance(item, dict):
+                            continue
+                        term = str(item.get("term") or "").strip()
+                        meaning_zh = str(item.get("meaning_zh") or "").strip()
+                        if not term or not meaning_zh:
+                            continue
+                        try:
+                            saved = store.add_vocab_card(
+                                term=term,
+                                meaning_zh=meaning_zh,
+                                context=str(item.get("context") or ""),
+                                kind=str(item.get("kind") or "vocab"),
+                                source_session=src_sess,
+                            )
+                            missed_saved.append(saved)
+                        except ValueError:
+                            continue
                 try:
                     session = store.finish_session(
                         str(body.get("summary") or ""),
@@ -269,7 +372,15 @@ def _make_handler(
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 self._spawn_llm_enrichment(session["id"], session["summary"])
-                self._send_json(200, {"ok": True, "session": session, "streak_days": session["streak_days"]})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "session": session,
+                        "streak_days": session["streak_days"],
+                        "missed_saved": len(missed_saved),
+                    },
+                )
                 return
 
             if path == "/api/topics":

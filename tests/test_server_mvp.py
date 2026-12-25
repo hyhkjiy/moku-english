@@ -166,6 +166,120 @@ class TestMokuServerMVP(unittest.TestCase):
         self.assertGreaterEqual(len(seen_topics), 4)
         self.assertGreaterEqual(len(seen_vibes), 3)
 
+    def test_vocab_cards_chat_logs_and_legacy_migration(self) -> None:
+        # Vocab card creation + dedupe + ordering ahead of seed cards
+        code, c1 = self._post(
+            "/api/vocab_cards",
+            {
+                "term": "pick-me-up",
+                "meaning_zh": "提神饮品；让人打起精神的东西",
+                "context": "Coffee sounds like a great pick-me-up.",
+                "kind": "vocab",
+                "source_session": "sess_test_1",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(c1["ok"])
+        self.assertEqual(c1["card"]["kind"], "vocab")
+        self.assertEqual(c1["card"]["term"], "pick-me-up")
+
+        # Duplicate same-day vocab card updates instead of duplicating
+        code, c2 = self._post(
+            "/api/vocab_cards",
+            {
+                "term": "Pick-Me-Up",
+                "meaning_zh": "提神饮品或小物",
+                "context": "Coffee sounds like a great pick-me-up.",
+                "kind": "vocab",
+                "source_session": "sess_test_1",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(c1["card"]["id"], c2["card"]["id"])
+        self.assertEqual(c2["card"]["meaning_zh"], "提神饮品或小物")
+
+        code, raw = self._get("/api/flashcards")
+        self.assertEqual(code, 200)
+        cards = json.loads(raw)["flashcards"]
+        self.assertEqual(cards[0]["term"], "pick-me-up")
+
+        # finish_session accepts missed_cards
+        code, fin = self._post(
+            "/api/sessions/finish",
+            {
+                "summary": "Talked about coffee and sleep",
+                "mode": "audio",
+                "session_key": "sess_test_1",
+                "missed_cards": [
+                    {
+                        "term": "decaf",
+                        "meaning_zh": "低因咖啡",
+                        "context": "Maybe try switching to decaf after dinner?",
+                        "kind": "vocab",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(fin["missed_saved"], 1)
+
+        # Save & query date-archived chat logs on demand
+        code, log_res = self._post(
+            "/api/chat_logs",
+            {
+                "session_key": "sess_test_1",
+                "mode": "audio",
+                "topic": "Coffee vs. tea",
+                "cards_captured": 1,
+                "turns": [
+                    {"speaker": "moku", "text": "Coffee sounds like a great pick-me-up.", "gap_s": 2.4},
+                    {"speaker": "moku", "text": "Maybe try switching to decaf after dinner?", "gap_s": 8.1},
+                ],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(log_res["ok"])
+
+        code, q_raw = self._get("/api/chat_logs?days=7&limit=5&q=decaf")
+        self.assertEqual(code, 200)
+        logs = json.loads(q_raw)["logs"]
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["matched_turns"][0]["text"], "Maybe try switching to decaf after dinner?")
+
+        # Legacy SQLite DB missing kind/source_session migrates safely
+        import sqlite3
+        legacy_dir = self.root / "legacy"
+        legacy_data = legacy_dir / "data"
+        legacy_vault = legacy_dir / "vault"
+        legacy_data.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(legacy_data / "moku_english.sqlite3"))
+        db.executescript(
+            """
+            CREATE TABLE tips (
+                id TEXT PRIMARY KEY,
+                user_said TEXT NOT NULL,
+                native_way TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                mastered INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                mastered_at TEXT DEFAULT ''
+            );
+            INSERT INTO tips VALUES ('old_1', 'Open the light', 'Turn on the light', '开关用 turn on', 0, '2026-12-20T10:00:00+08:00', '');
+            """
+        )
+        db.commit()
+        db.close()
+
+        migrated = MokuStore(legacy_data, legacy_vault)
+        try:
+            migrated_cards = migrated.list_flashcards()
+            self.assertEqual(len(migrated_cards), 1)
+            self.assertEqual(migrated_cards[0]["kind"], "chinglish")
+            migrated.add_vocab_card("cozy vibe", "温馨惬意的氛围", "It keeps the cozy vibe.")
+            self.assertEqual(migrated.list_flashcards()[0]["term"], "cozy vibe")
+        finally:
+            migrated.close()
+
     def test_auth_token_enforcement(self) -> None:
         tmp2 = tempfile.TemporaryDirectory()
         srv = MokuServer(

@@ -162,6 +162,7 @@ class MokuState:
         self.state_file = self.data_dir / "state.json"
         self.tips_file = self.data_dir / "tips.jsonl"
         self.sessions_file = self.data_dir / "sessions.jsonl"
+        self.chat_logs_dir = self.data_dir / "chat_logs"
         self.server_client = server_client
 
         self._lock = threading.RLock()
@@ -203,6 +204,14 @@ class MokuState:
         self._spoken_text = ""
         self._spoken_updated_at = 0.0
         self._offline_topic_idx = 0
+        self._card_capture_seq = 0
+        self._card_capture_term = ""
+        self._card_capture_at = 0.0
+        self._practice_card: dict[str, Any] | None = None
+        self._active_session_key = ""
+        self._active_session_turns: list[dict[str, Any]] = []
+        self._active_session_cards = 0
+        self._active_session_date = ""
 
         self._load_persisted()
         if initial_volume is not None:
@@ -219,15 +228,30 @@ class MokuState:
             if not cid or cid in seen:
                 continue
             seen.add(cid)
+            kind = str(raw.get("kind") or "chinglish").strip().lower()
+            if kind not in ("vocab", "stuck", "chinglish"):
+                kind = "chinglish"
+            native = str(raw.get("native") or raw.get("term") or raw.get("native_way") or "")
+            tip = str(raw.get("tip") or raw.get("meaning_zh") or raw.get("reason") or "")
+            chinglish = str(raw.get("chinglish") or raw.get("context") or raw.get("user_said") or "")
             cards.append(
                 {
                     "id": cid,
-                    "chinglish": str(raw.get("chinglish") or ""),
-                    "native": str(raw.get("native") or ""),
-                    "tip": str(raw.get("tip") or ""),
+                    "kind": kind,
+                    "term": native,
+                    "meaning_zh": tip,
+                    "context": chinglish,
+                    "chinglish": chinglish,
+                    "native": native,
+                    "tip": tip,
+                    "source_session": str(raw.get("source_session") or ""),
+                    "created_at": str(raw.get("created_at") or ""),
                     "mastered": cid in self._mastered_ids,
                 }
             )
+        # Prioritize unmastered non-seed cards first while preserving relative order
+        default_ids = {c["id"] for c in DEFAULT_FLASHCARDS}
+        cards.sort(key=lambda c: (1 if c["mastered"] else 0, 1 if c["id"] in default_ids else 0))
         return cards
 
     def _load_persisted(self) -> None:
@@ -246,7 +270,10 @@ class MokuState:
             self._mastered_ids = {str(x) for x in mastered if x}
         custom = raw.get("custom_cards")
         if isinstance(custom, list):
-            self._custom_cards = [c for c in custom if isinstance(c, dict) and c.get("id") and c.get("native")]
+            self._custom_cards = [
+                c for c in custom
+                if isinstance(c, dict) and c.get("id") and (c.get("native") or c.get("term"))
+            ]
         self._tips_count = max(0, int(raw.get("tips_count") or len(self._custom_cards)))
         self._sessions_count = max(0, int(raw.get("sessions_count") or 0))
         topic = raw.get("topic")
@@ -293,6 +320,235 @@ class MokuState:
         except OSError:
             pass
 
+    def _append_chat_log_file_locked(self, log_date: str, entry: dict[str, Any]) -> None:
+        try:
+            self.chat_logs_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.chat_logs_dir, 0o700)
+            except OSError:
+                pass
+            path = self.chat_logs_dir / f"{log_date}.jsonl"
+            existed = path.exists()
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            if not existed:
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def begin_session_log(self, mode: str = "audio") -> str:
+        clean_mode = "omni" if str(mode or "").strip().lower() == "omni" else "audio"
+        today_str = dt.date.today().isoformat()
+        with self._lock:
+            self._active_session_key = f"sess_{int(time.time() * 1000)}"
+            self._active_session_turns = []
+            self._active_session_cards = 0
+            self._active_session_date = today_str
+            self._append_chat_log_file_locked(
+                today_str,
+                {
+                    "type": "session_start",
+                    "session_key": self._active_session_key,
+                    "mode": clean_mode,
+                    "topic": self._topic,
+                    "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                },
+            )
+            return self._active_session_key
+
+    def record_chat_turn(
+        self,
+        speaker: str,
+        text: str,
+        gap_s: float = 0.0,
+        interrupted: bool = False,
+    ) -> None:
+        clean = normalize_phrase(text, max_len=420)
+        if not clean:
+            return
+        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        today_str = dt.date.today().isoformat()
+        turn = {
+            "ts": now_iso,
+            "speaker": str(speaker or "moku").strip().lower()[:24],
+            "text": clean,
+            "gap_s": round(max(0.0, float(gap_s or 0.0)), 1),
+            "interrupted": bool(interrupted),
+        }
+        with self._lock:
+            if not self._active_session_key:
+                self._active_session_key = f"sess_{int(time.time() * 1000)}"
+                self._active_session_date = today_str
+            log_date = self._active_session_date or today_str
+            self._active_session_turns.append(turn)
+            if len(self._active_session_turns) > 200:
+                self._active_session_turns = self._active_session_turns[-200:]
+            self._append_chat_log_file_locked(
+                log_date,
+                {
+                    "type": "turn",
+                    "session_key": self._active_session_key,
+                    "topic": self._topic,
+                    **turn,
+                },
+            )
+
+    def flush_session_log(self, mode: str = "audio") -> dict[str, Any] | None:
+        clean_mode = "omni" if str(mode or "").strip().lower() == "omni" else "audio"
+        with self._lock:
+            sess_key = self._active_session_key
+            turns = list(self._active_session_turns)
+            cards_cap = int(self._active_session_cards)
+            topic = self._topic
+            log_date = self._active_session_date or dt.date.today().isoformat()
+            self._active_session_key = ""
+            self._active_session_turns = []
+            self._active_session_cards = 0
+            self._active_session_date = ""
+            if not sess_key:
+                return None
+            self._append_chat_log_file_locked(
+                log_date,
+                {
+                    "type": "session_end",
+                    "session_key": sess_key,
+                    "mode": clean_mode,
+                    "turns_count": len(turns),
+                    "cards_captured": cards_cap,
+                    "ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                },
+            )
+        if turns and self.server_client is not None and getattr(self.server_client, "configured", False):
+            def _push() -> None:
+                self.server_client.push_chat_log(
+                    session_key=sess_key,
+                    mode=clean_mode,
+                    turns=turns,
+                    topic=topic,
+                    log_date=log_date,
+                    cards_captured=cards_cap,
+                )
+            threading.Thread(target=_push, name="moku-chatlog-sync", daemon=True).start()
+        return {"session_key": sess_key, "log_date": log_date, "turns_count": len(turns), "cards_captured": cards_cap}
+
+    def query_recent_chat_logs(self, days: int = 7, limit: int = 6, query: str = "") -> dict[str, Any]:
+        days_n = max(1, min(30, int(days or 7)))
+        limit_n = max(1, min(20, int(limit or 6)))
+        q = str(query or "").strip().lower()
+        cutoff = (dt.date.today() - dt.timedelta(days=days_n - 1)).isoformat()
+        entries: list[dict[str, Any]] = []
+
+        if self.chat_logs_dir.is_dir():
+            files = sorted(self.chat_logs_dir.glob("*.jsonl"), reverse=True)
+            for f in files:
+                day_str = f.stem
+                if len(day_str) == 10 and day_str < cutoff:
+                    continue
+                try:
+                    lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                for raw_ln in reversed(lines):
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw_ln)
+                    except Exception:
+                        continue
+                    if obj.get("type") not in ("turn", "card"):
+                        continue
+                    text = str(obj.get("text") or obj.get("term") or obj.get("context") or "")
+                    topic = str(obj.get("topic") or "")
+                    if q and q not in text.lower() and q not in topic.lower() and q not in str(obj.get("term") or "").lower():
+                        continue
+                    entries.append(
+                        {
+                            "date": day_str,
+                            "type": str(obj.get("type")),
+                            "speaker": str(obj.get("speaker") or ""),
+                            "text": normalize_phrase(text, max_len=140),
+                            "gap_s": obj.get("gap_s", 0.0),
+                        }
+                    )
+                    if len(entries) >= limit_n:
+                        break
+                if len(entries) >= limit_n:
+                    break
+
+        if not entries and self.server_client is not None and getattr(self.server_client, "configured", False):
+            remote_logs = self.server_client.fetch_chat_logs(days=days_n, limit=limit_n, query=q) or []
+            for rl in remote_logs:
+                if not isinstance(rl, dict):
+                    continue
+                day_str = str(rl.get("log_date") or "")
+                turns = rl.get("matched_turns") or rl.get("turns") or []
+                for t in reversed(list(turns)):
+                    if not isinstance(t, dict):
+                        continue
+                    entries.append(
+                        {
+                            "date": day_str,
+                            "type": "turn",
+                            "speaker": str(t.get("speaker") or "moku"),
+                            "text": normalize_phrase(str(t.get("text") or ""), max_len=140),
+                            "gap_s": t.get("gap_s", 0.0),
+                        }
+                    )
+                    if len(entries) >= limit_n:
+                        break
+                if len(entries) >= limit_n:
+                    break
+
+        return {"ok": True, "count": len(entries), "entries": entries}
+
+    def trigger_card_capture(self, term: str = "") -> dict[str, Any]:
+        short_term = normalize_phrase(term, max_len=24) if term else ""
+        with self._lock:
+            self._card_capture_seq += 1
+            self._card_capture_term = short_term
+            self._card_capture_at = time.time()
+            return {
+                "ok": True,
+                "card_capture_seq": self._card_capture_seq,
+                "card_capture_term": self._card_capture_term,
+            }
+
+    def set_practice_card(self, card: dict[str, Any] | None) -> dict[str, Any] | None:
+        if card is None:
+            with self._lock:
+                self._practice_card = None
+            return None
+        term = normalize_phrase(str(card.get("term") or card.get("native") or ""), max_len=100)
+        if not term:
+            with self._lock:
+                self._practice_card = None
+            return None
+        meaning_zh = normalize_phrase(str(card.get("meaning_zh") or card.get("tip") or ""), max_len=100)
+        context = normalize_phrase(str(card.get("context") or card.get("chinglish") or ""), max_len=160)
+        kind = str(card.get("kind") or "chinglish").strip().lower()
+        if kind not in ("vocab", "stuck", "chinglish"):
+            kind = "chinglish"
+        # Look up matching recent chat snippet on demand
+        excerpt: list[str] = []
+        search_q = term if len(term) <= 32 else (term.split()[:2][0] if term.split() else "")
+        if search_q:
+            res = self.query_recent_chat_logs(days=30, limit=3, query=search_q)
+            excerpt = [str(e.get("text") or "") for e in res.get("entries", []) if e.get("text")][:3]
+        enriched = {
+            "id": str(card.get("id") or ""),
+            "kind": kind,
+            "term": term,
+            "meaning_zh": meaning_zh,
+            "context": context,
+            "excerpt": excerpt,
+        }
+        with self._lock:
+            self._practice_card = enriched
+            return dict(enriched)
+
     def sync_from_server(self) -> bool:
         """Pull mission & flashcards from Moku Server and flush any queued offline writes."""
         client = self.server_client
@@ -323,15 +579,21 @@ class MokuState:
                     if item.get("mastered"):
                         mastered.add(cid)
                     if cid not in default_ids:
+                        kind = str(item.get("kind") or "chinglish").strip().lower()
+                        if kind not in ("vocab", "stuck", "chinglish"):
+                            kind = "chinglish"
                         custom.append(
                             {
                                 "id": cid,
-                                "chinglish": str(item.get("chinglish") or item.get("user_said") or ""),
-                                "native": str(item.get("native") or item.get("native_way") or ""),
-                                "tip": str(item.get("tip") or item.get("reason") or ""),
+                                "kind": kind,
+                                "chinglish": str(item.get("context") or item.get("chinglish") or item.get("user_said") or ""),
+                                "native": str(item.get("term") or item.get("native") or item.get("native_way") or ""),
+                                "tip": str(item.get("meaning_zh") or item.get("tip") or item.get("reason") or ""),
+                                "source_session": str(item.get("source_session") or ""),
+                                "created_at": str(item.get("created_at") or ""),
                             }
                         )
-                self._custom_cards = custom[:50]
+                self._custom_cards = custom[:60]
                 self._mastered_ids = mastered
             self._server_synced = True
             self._save_persisted_locked()
@@ -380,6 +642,7 @@ class MokuState:
             self._speed_dirty_in_session = False
             self._spoken_text = ""
             self._spoken_updated_at = 0.0
+            self._practice_card = None
             if error:
                 self._mood = "cry"
                 self._phrase = normalize_phrase(error, max_len=36)
@@ -558,6 +821,26 @@ class MokuState:
         return result
 
     def get_today_mission(self) -> dict[str, Any]:
+        with self._lock:
+            practice = dict(self._practice_card) if self._practice_card is not None else None
+        if practice is not None:
+            return {
+                "ok": True,
+                "topic": normalize_phrase(f"Revisit '{practice['term']}' from our last chat", max_len=140),
+                "opener_vibe": "warm_callback",
+                "alt_topics": [],
+                "streak_days": self._streak_days,
+                "pending_cards": sum(1 for c in self._build_cards_locked() if not c["mastered"]),
+                "speaking_speed": self._speed,
+                "review_cards": [],
+                "practice_card": {
+                    "kind": practice["kind"],
+                    "term": practice["term"],
+                    "meaning_zh": practice["meaning_zh"],
+                    "context": practice["context"],
+                    "excerpt": list(practice.get("excerpt") or [])[:2],
+                },
+            }
         if self.server_client is not None and getattr(self.server_client, "configured", False):
             remote = self.server_client.fetch_mission()
             if isinstance(remote, dict) and remote.get("ok"):
@@ -606,6 +889,119 @@ class MokuState:
                 "review_cards": review,
             }
 
+    def save_vocab_card(
+        self,
+        term: str,
+        meaning_zh: str,
+        context: str = "",
+        kind: str = "vocab",
+    ) -> dict[str, Any]:
+        clean_term = normalize_phrase(term, max_len=80)
+        clean_meaning = normalize_phrase(meaning_zh, max_len=60)
+        if not clean_term:
+            raise ValueError("term is required")
+        if not clean_meaning:
+            raise ValueError("meaning_zh is required")
+        norm_kind = str(kind or "vocab").strip().lower()
+        if norm_kind not in ("vocab", "stuck"):
+            norm_kind = "vocab"
+
+        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        today_str = dt.date.today().isoformat()
+        with self._lock:
+            clean_ctx = normalize_phrase(context, max_len=140)
+            if not clean_ctx:
+                clean_ctx = normalize_phrase(self._spoken_text or self._topic or "来自最近对话", max_len=140)
+            sess_key = self._active_session_key
+
+            # Deduplicate against unmastered recent custom card with same kind + term
+            card_id = ""
+            for existing in self._custom_cards:
+                if (
+                    str(existing.get("kind") or "chinglish") == norm_kind
+                    and str(existing.get("native") or existing.get("term") or "").strip().lower() == clean_term.lower()
+                    and str(existing.get("id") or "") not in self._mastered_ids
+                ):
+                    existing["tip"] = clean_meaning
+                    if clean_ctx:
+                        existing["chinglish"] = clean_ctx
+                    if sess_key:
+                        existing["source_session"] = sess_key
+                    card_id = str(existing["id"])
+                    break
+
+            if not card_id:
+                self._tips_count += 1
+                card_id = f"{norm_kind}_{int(time.time() * 1000)}_{self._tips_count}"
+                card = {
+                    "id": card_id,
+                    "kind": norm_kind,
+                    "chinglish": clean_ctx,
+                    "native": clean_term,
+                    "tip": clean_meaning,
+                    "source_session": sess_key,
+                    "created_at": now_iso,
+                }
+                self._custom_cards.insert(0, card)
+                self._active_session_cards += 1
+            self._card_index = 0
+            # Trigger cute cartoon capture animation without disrupting Moku's current mood or subtitle
+            self._card_capture_seq += 1
+            self._card_capture_term = normalize_phrase(clean_term, max_len=24)
+            self._card_capture_at = time.time()
+            cap_seq = self._card_capture_seq
+
+            self._append_jsonl_locked(
+                self.tips_file,
+                {
+                    "id": card_id,
+                    "kind": norm_kind,
+                    "term": clean_term,
+                    "meaning_zh": clean_meaning,
+                    "context": clean_ctx,
+                    "source_session": sess_key,
+                    "ts": now_iso,
+                },
+            )
+            self._append_chat_log_file_locked(
+                self._active_session_date or today_str,
+                {
+                    "type": "card",
+                    "session_key": sess_key,
+                    "kind": norm_kind,
+                    "term": clean_term,
+                    "meaning_zh": clean_meaning,
+                    "context": clean_ctx,
+                    "topic": self._topic,
+                    "ts": now_iso,
+                },
+            )
+            self._save_persisted_locked()
+
+        synced = False
+        if self.server_client is not None and getattr(self.server_client, "configured", False):
+            resp = self.server_client.push_vocab_card(
+                clean_term,
+                clean_meaning,
+                clean_ctx,
+                kind=norm_kind,
+                source_session=sess_key,
+            )
+            synced = bool(resp and resp.get("ok"))
+            with self._lock:
+                self._server_synced = synced
+
+        return {
+            "ok": True,
+            "card_id": card_id,
+            "kind": norm_kind,
+            "term": clean_term,
+            "meaning_zh": clean_meaning,
+            "saved": True,
+            "synced": synced,
+            "card_capture_seq": cap_seq,
+        }
+
     def log_english_tip(self, user_said: str, native_way: str, reason: str = "") -> dict[str, Any]:
         said = normalize_phrase(user_said, max_len=100)
         native = normalize_phrase(native_way, max_len=100)
@@ -613,25 +1009,36 @@ class MokuState:
         if not said or not native:
             raise ValueError("user_said and native_way are required")
 
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         with self._lock:
             self._tips_count += 1
             tip_id = f"tip_{int(time.time() * 1000)}_{self._tips_count}"
+            sess_key = self._active_session_key
             card = {
                 "id": tip_id,
+                "kind": "chinglish",
                 "chinglish": said,
                 "native": native,
                 "tip": why or "来自实时对话纠错",
+                "source_session": sess_key,
+                "created_at": now_iso,
             }
             self._custom_cards.insert(0, card)
             self._card_index = 0
+            self._active_session_cards += 1
+            self._card_capture_seq += 1
+            self._card_capture_term = normalize_phrase(native, max_len=24)
+            self._card_capture_at = time.time()
+            cap_seq = self._card_capture_seq
             self._append_jsonl_locked(
                 self.tips_file,
                 {
                     "id": tip_id,
+                    "kind": "chinglish",
                     "user_said": said,
                     "native_way": native,
                     "reason": why,
+                    "source_session": sess_key,
                     "ts": now_iso,
                 },
             )
@@ -647,7 +1054,7 @@ class MokuState:
 
         synced = False
         if self.server_client is not None and getattr(self.server_client, "configured", False):
-            resp = self.server_client.push_tip(said, native, why)
+            resp = self.server_client.push_tip(said, native, why, kind="chinglish", source_session=sess_key)
             synced = bool(resp and resp.get("ok"))
             with self._lock:
                 self._server_synced = synced
@@ -659,9 +1066,15 @@ class MokuState:
             "synced": synced,
             "mood": self._mood,
             "phrase": self._phrase,
+            "card_capture_seq": cap_seq,
         }
 
-    def finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any]:
+    def finish_session(
+        self,
+        summary: str,
+        mode: str = "audio",
+        missed_cards: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         clean_summary = normalize_phrase(summary, max_len=160)
         if not clean_summary:
             raise ValueError("summary is required")
@@ -669,9 +1082,37 @@ class MokuState:
         if clean_mode not in ("audio", "omni"):
             clean_mode = "audio"
 
+        saved_missed: list[dict[str, Any]] = []
+        if isinstance(missed_cards, list):
+            for item in missed_cards[:3]:
+                if not isinstance(item, dict):
+                    continue
+                term = str(item.get("term") or "").strip()
+                meaning_zh = str(item.get("meaning_zh") or "").strip()
+                if not term or not meaning_zh:
+                    continue
+                try:
+                    self.save_vocab_card(
+                        term=term,
+                        meaning_zh=meaning_zh,
+                        context=str(item.get("context") or ""),
+                        kind=str(item.get("kind") or "vocab"),
+                    )
+                    saved_missed.append(
+                        {
+                            "term": term,
+                            "meaning_zh": meaning_zh,
+                            "context": str(item.get("context") or ""),
+                            "kind": str(item.get("kind") or "vocab"),
+                        }
+                    )
+                except ValueError:
+                    continue
+
         today_str = dt.date.today().isoformat()
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         with self._lock:
+            sess_key = self._active_session_key
             if self._last_practice_date != today_str:
                 self._streak_days += 1
                 self._last_practice_date = today_str
@@ -681,6 +1122,7 @@ class MokuState:
                 "mode": clean_mode,
                 "summary": clean_summary,
                 "streak_days": self._streak_days,
+                "missed_saved": len(saved_missed),
                 "ts": now_iso,
             }
             self._append_jsonl_locked(self.sessions_file, entry)
@@ -696,7 +1138,12 @@ class MokuState:
 
         synced = False
         if self.server_client is not None and getattr(self.server_client, "configured", False):
-            resp = self.server_client.push_finish_session(clean_summary, clean_mode)
+            resp = self.server_client.push_finish_session(
+                clean_summary,
+                clean_mode,
+                missed_cards=saved_missed or None,
+                session_key=sess_key,
+            )
             synced = bool(resp and resp.get("ok"))
             if synced and "streak_days" in resp:
                 with self._lock:
@@ -710,6 +1157,7 @@ class MokuState:
             "streak_days": streak_days,
             "sessions_count": sessions_count,
             "mode": clean_mode,
+            "missed_saved": len(saved_missed),
             "synced": synced,
             "mood": self._mood,
             "phrase": self._phrase,
@@ -787,4 +1235,8 @@ class MokuState:
                 "poke_seq": self._poke_seq,
                 "spoken_text": self._spoken_text,
                 "spoken_updated_at": round(self._spoken_updated_at, 3),
+                "card_capture_seq": self._card_capture_seq,
+                "card_capture_term": self._card_capture_term,
+                "card_capture_at": round(self._card_capture_at, 3),
+                "practice_card": dict(self._practice_card) if self._practice_card is not None else None,
             }

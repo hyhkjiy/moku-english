@@ -72,8 +72,64 @@
     "timeoutSeconds": 5
   },
   {
+    "name": "save_vocab_card",
+    "description": "Silently save an unfamiliar English word, phrase, or missed speaking point from the current chat into the user's flashcard deck with a concise Chinese explanation and original chat sentence. Call whenever the user asks what a word means, looks confused, hesitates, or misses a keyword during conversation.",
+    "url": "http://127.0.0.1:18790/tools/save_vocab_card",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "term": {
+          "type": "string",
+          "description": "The English word or short phrase to remember (<= 48 chars)."
+        },
+        "meaning_zh": {
+          "type": "string",
+          "description": "Concise Chinese meaning/explanation (<= 40 chars)."
+        },
+        "context": {
+          "type": "string",
+          "description": "The exact short English sentence or situation from this chat where it appeared."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["vocab", "stuck"],
+          "description": "Use 'vocab' for an unfamiliar word/phrase Moku said or explained; 'stuck' when the user got stuck or could not recall how to say it."
+        }
+      },
+      "required": ["term", "meaning_zh"]
+    },
+    "foreground": true,
+    "background": true,
+    "timeoutSeconds": 5
+  },
+  {
+    "name": "get_recent_chats",
+    "description": "Query recent date-archived chat logs on demand to recall an earlier conversation topic, sentence, or context.",
+    "url": "http://127.0.0.1:18790/tools/get_recent_chats",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Optional keyword, word, or topic to search in recent chat logs."
+        },
+        "days": {
+          "type": "integer",
+          "description": "How many recent days to search (default 7)."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum number of snippets to return (default 4)."
+        }
+      }
+    },
+    "foreground": true,
+    "background": true,
+    "timeoutSeconds": 5
+  },
+  {
     "name": "finish_session",
-    "description": "Complete today's speaking session, increment the streak, and save the recap to the review notebook.",
+    "description": "Complete today's speaking session, increment the streak, optionally record up to 3 missed/unfamiliar words or phrases into flashcards, and save the recap.",
     "url": "http://127.0.0.1:18790/tools/finish_session",
     "parameters": {
       "type": "object",
@@ -85,6 +141,20 @@
         "mode": {
           "type": "string",
           "enum": ["audio", "omni"]
+        },
+        "missed_cards": {
+          "type": "array",
+          "description": "Optional 1 to 3 unfamiliar words/phrases or stuck points from this chat not yet saved.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "term": { "type": "string" },
+              "meaning_zh": { "type": "string" },
+              "context": { "type": "string" },
+              "kind": { "type": "string", "enum": ["vocab", "stuck"] }
+            },
+            "required": ["term", "meaning_zh"]
+          }
         }
       },
       "required": ["summary"]

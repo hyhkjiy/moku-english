@@ -28,6 +28,7 @@ from apply_config import (
 )
 from o5_runner import (
     O5Runner,
+    apply_card_practice_to_prompt,
     apply_speed_to_prompt as runner_cfg_speed,
     find_o5_harness_dir,
     map_ui_volume_to_o5 as runner_map_ui_volume,
@@ -79,12 +80,18 @@ class TestApplyConfig(unittest.TestCase):
             "/maixapp/apps/moku_english/harness/moku_camera_feeder.py",
         )
         self.assertTrue(merged["audio"]["echoCancel"])
+        self.assertTrue(merged["audio"]["micGateWhilePlaying"])
+        self.assertEqual(merged["audio"]["gateTailMs"], 350)
         self.assertTrue(merged["audio"]["residualEchoGuard"])
         self.assertEqual(merged["audio"]["micDuckWhilePlaying"], 0.35)
-        self.assertFalse(merged["audio"]["micGateWhilePlaying"])
+        self.assertTrue(merged["audio"]["echoTrace"])
+        self.assertEqual(merged["log"]["level"], "debug")
         self.assertFalse(merged["video"]["enabled"])
-        self.assertEqual(len(merged["tools"]["custom"]["http"]), 4)
+        self.assertEqual(len(merged["tools"]["custom"]["http"]), 6)
         self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
+        tool_names = [t["name"] for t in merged["tools"]["custom"]["http"]]
+        self.assertIn("save_vocab_card", tool_names)
+        self.assertIn("get_recent_chats", tool_names)
 
 
 class TestDeviceServerSync(unittest.TestCase):
@@ -167,10 +174,12 @@ class TestO5Runner(unittest.TestCase):
 
         for map_fn in (apply_map_ui_volume, runner_map_ui_volume):
             self.assertEqual(map_fn(0, scale=0.3), 0)
+            self.assertEqual(map_fn(30, scale=0.3), 10)
             self.assertEqual(map_fn(50, scale=0.3), 15)
-            self.assertEqual(map_fn(76, scale=0.3), 23)
-            self.assertEqual(map_fn(100, scale=0.3), 30)
-            self.assertEqual(map_fn(100, scale=0.8), 30)
+            self.assertEqual(map_fn(60, scale=0.3), 18)
+            self.assertEqual(map_fn(76, scale=0.3), 20)
+            self.assertEqual(map_fn(100, scale=0.3), 20)
+            self.assertEqual(map_fn(100, scale=0.8), 20)
 
     def test_write_system_volume_and_idempotent_speed_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +233,7 @@ class TestO5Runner(unittest.TestCase):
                 system_configs_path=sys_cfg,
             )
             self.assertEqual(runner.status()["system_volume"], 76)
-            self.assertEqual(runner.status()["o5_output_volume"], 23)
+            self.assertEqual(runner.status()["o5_output_volume"], 20)
 
             # Explicit override keeps outputVolume=0 untouched
             res1 = runner.start(mode="audio", config_path=override_cfg)
@@ -232,16 +241,20 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
             self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
 
-            # Default launch maps UI volume (76 * 0.3 = 23) and enables echo guards
+            # Default launch maps UI volume (76 * 0.3 clamped to 20) and enables mic gate + echoTrace
             res2 = runner.start(mode="audio")
             self.assertTrue(res2["ok"])
             runner.stop()
-            synced_audio = json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]
-            self.assertEqual(synced_audio["outputVolume"], 23)
+            synced_cfg = json.loads(default_cfg.read_text(encoding="utf-8"))
+            synced_audio = synced_cfg["audio"]
+            self.assertEqual(synced_audio["outputVolume"], 20)
             self.assertTrue(synced_audio["echoCancel"])
+            self.assertTrue(synced_audio["micGateWhilePlaying"])
+            self.assertEqual(synced_audio["gateTailMs"], 350)
             self.assertTrue(synced_audio["residualEchoGuard"])
             self.assertEqual(synced_audio["micDuckWhilePlaying"], 0.35)
-            self.assertFalse(synced_audio["micGateWhilePlaying"])
+            self.assertTrue(synced_audio["echoTrace"])
+            self.assertEqual(synced_cfg["log"]["level"], "debug")
 
     def test_start_ready_transition_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,6 +300,103 @@ class TestO5Runner(unittest.TestCase):
             self.assertTrue(stopped["stopped"])
             self.assertFalse(runner.is_running())
             self.assertEqual(state.snapshot()["mode"], "desk")
+
+    def test_card_practice_prompt_and_chat_log_archive(self) -> None:
+        base_prompt = "You are Moku."
+        card = {
+            "kind": "vocab",
+            "term": "pick-me-up",
+            "meaning_zh": "提神饮品",
+            "context": "Coffee sounds like a great pick-me-up.",
+            "excerpt": ["Coffee sounds like a great pick-me-up."],
+        }
+        injected = apply_card_practice_to_prompt(base_prompt, card)
+        self.assertIn("[CARD_PRACTICE]", injected)
+        self.assertIn("pick-me-up", injected)
+        self.assertIn("提神饮品", injected)
+        # Re-applying replaces idempotently
+        injected2 = apply_card_practice_to_prompt(
+            injected,
+            {
+                "kind": "vocab",
+                "term": "cozy vibe",
+                "meaning_zh": "温馨惬意的氛围",
+                "context": "It definitely keeps the cozy vibe.",
+                "excerpt": ["It definitely keeps the cozy vibe."],
+            },
+        )
+        self.assertEqual(injected2.count("[CARD_PRACTICE]"), 1)
+        self.assertNotIn("pick-me-up", injected2)
+        self.assertIn("cozy vibe", injected2)
+        # Stripping removes block cleanly
+        stripped = apply_card_practice_to_prompt(injected2, None)
+        self.assertNotIn("[CARD_PRACTICE]", stripped)
+        self.assertEqual(stripped, base_prompt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_data = root / "srv_data"
+            vault = root / "vault"
+            dev_data = root / "dev_data"
+            cfg = root / "o5.json"
+            cfg.write_text(json.dumps({"foreground": {"taskPrompt": "You are Moku."}, "audio": {"outputVolume": 0}}), encoding="utf-8")
+
+            mock_script = root / "mock_o5_log.py"
+            mock_script.write_text(
+                "import signal, sys, time\n"
+                "from pathlib import Path\n"
+                "log_path = Path(sys.argv[sys.argv.index('--log-file') + 1])\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "time.sleep(0.2)\n"
+                "log_path.write_text('info: session.created ok\\n00:01:02 INFO o5.main: [口播回合] Coffee sounds like a great pick-me-up.\\n', encoding='utf-8')\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+
+            srv = MokuServer(host="127.0.0.1", port=0, data_dir=srv_data, vault_dir=vault, quiet=True)
+            srv.start()
+            try:
+                url = f"http://{srv.address[0]}:{srv.address[1]}"
+                client = DeviceServerClient(data_dir=dev_data, server_url=url, timeout=2.0)
+                state = MokuState(data_dir=dev_data, server_client=client)
+                runner = O5Runner(
+                    state=state,
+                    default_config=cfg,
+                    default_log=root / "o5.log",
+                    command_override=[sys.executable, str(mock_script)],
+                    follow_system_volume=False,
+                )
+                # Launch from card -> injects [CARD_PRACTICE]
+                self.assertTrue(runner.start(mode="audio", practice_card=card)["ok"])
+                prompt_with_card = json.loads(cfg.read_text(encoding="utf-8"))["foreground"]["taskPrompt"]
+                self.assertIn("[CARD_PRACTICE]", prompt_with_card)
+                self.assertIn("pick-me-up", prompt_with_card)
+
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if state.snapshot()["spoken_text"]:
+                        break
+                    time.sleep(0.1)
+                runner.stop()
+
+                # Wait briefly for async chat log sync thread
+                deadline = time.monotonic() + 2.5
+                synced_logs = []
+                while time.monotonic() < deadline:
+                    synced_logs = srv.store.query_chat_logs(days=7, limit=5, query="pick-me-up")
+                    if synced_logs:
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(synced_logs, "Expected chat log to sync to server")
+                self.assertIn("pick-me-up", synced_logs[0]["turns"][0]["text"])
+
+                # Normal launch clears [CARD_PRACTICE]
+                self.assertTrue(runner.start(mode="audio", practice_card=None)["ok"])
+                prompt_plain = json.loads(cfg.read_text(encoding="utf-8"))["foreground"]["taskPrompt"]
+                self.assertNotIn("[CARD_PRACTICE]", prompt_plain)
+                runner.stop()
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

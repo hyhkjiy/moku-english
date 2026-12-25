@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 import os
 import signal
 import subprocess
@@ -68,8 +69,9 @@ RECT_BTN_AUDIO = (24, 396, 186, 68)
 RECT_BTN_OMNI = (227, 396, 186, 68)
 RECT_BTN_CARD = (430, 396, 186, 68)
 RECT_CARD_BOX = (24, 54, 592, 328)
-RECT_BTN_MASTER = (24, 396, 288, 68)
-RECT_BTN_NEXT = (328, 396, 288, 68)
+RECT_BTN_CHAT_CARD = (24, 396, 214, 68)
+RECT_BTN_MASTER = (250, 396, 178, 68)
+RECT_BTN_NEXT = (440, 396, 176, 68)
 RECT_BTN_STOP_SESSION = (360, 396, 256, 68)
 # Quick Controls overlay hit regions
 RECT_VOL_MINUS = (46, 106, 84, 68)
@@ -152,6 +154,8 @@ def _init_colors(image_mod) -> dict[str, Any]:
         "charcoal_press": rgb(28, 30, 34),
         "flame": rgb(226, 98, 54),            # #E26236
         "flame_press": rgb(196, 78, 38),
+        "flame_soft": rgb(249, 230, 223),     # #F9E6DF
+        "gold": rgb(242, 184, 64),            # #F2B840 cute cartoon sparkle
         "sage": rgb(54, 148, 102),            # #369466
         "sage_press": rgb(40, 118, 80),
         "danger": rgb(194, 72, 68),           # #C24844
@@ -392,6 +396,9 @@ class MokuDeviceApp:
         self._subtitle_pages = 1
         self._cam_preview_img = None
         self._cam_preview_mtime_ns = 0
+        self._last_capture_seq = 0
+        self._capture_anim_start = -10.0
+        self._capture_anim_term = ""
 
         self._cur_mood = ""
         self._frame_idx = 0
@@ -428,6 +435,8 @@ class MokuDeviceApp:
         if mode == "flashcard":
             if in_rect(x, y, RECT_BACK):
                 return "back"
+            if in_rect(x, y, RECT_BTN_CHAT_CARD) or in_rect(x, y, RECT_CARD_BOX):
+                return "chat_card"
             if in_rect(x, y, RECT_BTN_MASTER):
                 return "master"
             if in_rect(x, y, RECT_BTN_NEXT):
@@ -481,10 +490,13 @@ class MokuDeviceApp:
             self.state.next_flashcard()
         elif btn == "master":
             self.state.master_current_flashcard()
+        elif btn == "chat_card":
+            card = self.state.current_flashcard()
+            self.o5_runner.start(mode="audio", practice_card=card)
         elif btn == "audio":
-            self.o5_runner.start(mode="audio")
+            self.o5_runner.start(mode="audio", practice_card=None)
         elif btn == "omni":
-            self.o5_runner.start(mode="omni")
+            self.o5_runner.start(mode="omni", practice_card=None)
         elif btn == "stop_session":
             self.o5_runner.stop()
         elif btn == "next_subtitle_page":
@@ -659,6 +671,7 @@ class MokuDeviceApp:
         self._draw_button(RECT_BTN_AUDIO, "闲聊 Audio", audio_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_CARD, f"闪卡 ({pending})", card_fill, c["white"], scale=0.72)
+        self._draw_card_capture_fx(now)
 
     def _load_cam_preview(self):
         try:
@@ -716,6 +729,110 @@ class MokuDeviceApp:
             _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 90, "镜头启动中...", c["white"], 0.56)
             _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 114, "Camera ready soon", c["muted"], 0.44)
 
+    def _draw_sparkle(self, cx: int, cy: int, r: int, color, core_color=None) -> None:
+        if r <= 1:
+            return
+        canvas = self.canvas
+        x0, y0 = int(cx), int(cy)
+        canvas.draw_line(x0 - r, y0, x0 + r, y0, color, thickness=2)
+        canvas.draw_line(x0, y0 - r, x0, y0 + r, color, thickness=2)
+        if core_color is not None and r >= 4:
+            canvas.draw_circle(x0, y0, max(1, r // 3), core_color, thickness=-1)
+
+    def _draw_card_capture_fx(self, now: float) -> None:
+        """Cute cartoon pop-and-tuck animation when Moku captures a vocab/stuck card."""
+        duration_s = 2.2
+        elapsed = now - self._capture_anim_start
+        if elapsed < 0.0 or elapsed >= duration_s:
+            return
+        c = self.c
+        canvas = self.canvas
+
+        # Base resting spot in upper-left safe zone (clear of Moku, Omni tablet, and subtitles)
+        base_x, base_y = 48, 86
+        base_w, base_h = 98, 66
+
+        if elapsed < 0.45:
+            # Phase 1: playful spring overshoot pop-in
+            u = elapsed / 0.45
+            scale = 0.25 + 0.87 * math.sin(min(1.0, u * 1.15) * math.pi * 0.5)
+            if u > 0.72:
+                scale = 1.12 - 0.12 * ((u - 0.72) / 0.28)
+            cx = base_x + base_w // 2
+            cy = base_y + base_h // 2 + int((1.0 - u) * 18)
+            sparkle_r = int(4 + 6 * math.sin(u * math.pi))
+        elif elapsed < 1.45:
+            # Phase 2: gentle cartoon bobbing hold
+            u = (elapsed - 0.45) / 1.0
+            scale = 1.0 + 0.03 * math.sin(u * math.pi * 2.0)
+            cx = base_x + base_w // 2
+            cy = base_y + base_h // 2 + int(5.0 * math.sin(u * math.pi * 2.5))
+            sparkle_r = int(5 + 3 * abs(math.sin(u * math.pi * 3.0)))
+        else:
+            # Phase 3: arc upward-left and tuck away with starburst puff
+            u = (elapsed - 1.45) / 0.75
+            ease = u * u
+            scale = max(0.22, 1.0 - 0.78 * ease)
+            cx = int((base_x + base_w // 2) * (1.0 - ease) + 28 * ease)
+            cy = int((base_y + base_h // 2) * (1.0 - ease) + 52 * ease - 22 * math.sin(u * math.pi))
+            sparkle_r = int(6 * (1.0 - u))
+
+        # Final starburst puff after card tucks into corner
+        if elapsed >= 1.95:
+            pu = (elapsed - 1.95) / 0.25
+            pr = int(6 + 16 * pu)
+            dot_r = max(1, int(4 * (1.0 - pu)))
+            for dx, dy, col in ((-pr, -4, c["gold"]), (pr, -6, c["flame"]), (-6, pr, c["flame"]), (8, pr - 2, c["gold"])):
+                canvas.draw_circle(28 + dx, 52 + dy, dot_r, col, thickness=-1)
+            if elapsed >= 2.08:
+                return
+
+        w = max(24, int(base_w * scale))
+        h = max(18, int(base_h * scale))
+        x = max(8, cx - w // 2)
+        y = max(46, cy - h // 2)
+
+        # Offset drop shadow + cream cartoon card body + deep ink outline
+        sh = max(2, int(4 * scale))
+        canvas.draw_rect(x + sh, y + sh, w, h, c["border"], thickness=-1)
+        _draw_box(canvas, (x, y, w, h), c["card"], border=c["ink"], border_w=2)
+
+        # Flame-orange top ribbon bar
+        rib_h = max(5, int(14 * scale))
+        canvas.draw_rect(x + 2, y + 2, max(1, w - 4), rib_h, c["flame"], thickness=-1)
+
+        # Cute mini face on the card (eyes + happy smile) when large enough
+        if scale >= 0.55:
+            ex_off = int(14 * scale)
+            ey = y + rib_h + int(16 * scale)
+            eye_r = max(2, int(3 * scale))
+            canvas.draw_circle(cx - ex_off, ey, eye_r, c["ink"], thickness=-1)
+            canvas.draw_circle(cx + ex_off, ey, eye_r, c["ink"], thickness=-1)
+            # Rosy blush dots
+            bl_r = max(1, int(2 * scale))
+            canvas.draw_circle(cx - ex_off - int(8 * scale), ey + int(5 * scale), bl_r, c["flame_soft"], thickness=-1)
+            canvas.draw_circle(cx + ex_off + int(8 * scale), ey + int(5 * scale), bl_r, c["flame_soft"], thickness=-1)
+            # Tiny smiling line
+            sy = ey + int(8 * scale)
+            canvas.draw_line(cx - int(6 * scale), sy, cx, sy + int(3 * scale), c["ink"], thickness=2)
+            canvas.draw_line(cx, sy + int(3 * scale), cx + int(6 * scale), sy, c["ink"], thickness=2)
+            # Decorative mini text line at bottom of card
+            ly = y + h - int(11 * scale)
+            lw = int(w * 0.52)
+            canvas.draw_line(cx - lw // 2, ly, cx + lw // 2, ly, c["border"], thickness=2)
+
+            # Floating cartoon "+1" badge on upper-right corner of the card
+            bx, by, bw, bh = x + w - 26, max(44, y - 10), 34, 19
+            _draw_box(canvas, (bx, by, bw, bh), c["flame"], border=c["ink"], border_w=2)
+            canvas.draw_string(bx + 6, by + 2, "+1", c["white"], scale=0.46, wrap=False)
+
+        # Twinkling 4-point cartoon sparkles around the card
+        if sparkle_r > 2:
+            self._draw_sparkle(x - 10, y + 6, sparkle_r, c["gold"], c["white"])
+            self._draw_sparkle(x + w + 12, y + h - 10, max(2, sparkle_r - 1), c["flame"], c["gold"])
+            self._draw_sparkle(x + 12, y + h + 10, max(2, sparkle_r - 2), c["gold"], None)
+            self._draw_sparkle(x + w + 6, y - 8, max(2, sparkle_r - 2), c["gold"], None)
+
     def _render_session(self, snap: dict[str, Any], now: float) -> None:
         c = self.c
         canvas = self.canvas
@@ -731,7 +848,12 @@ class MokuDeviceApp:
             dot_color = c["sage"] if phase == "active" else c["flame"]
         canvas.draw_circle(24, 23, 7, dot_color, thickness=-1)
 
-        if phase == "active":
+        practice_card = snap.get("practice_card")
+        if isinstance(practice_card, dict) and practice_card.get("term"):
+            pt = str(practice_card.get("term") or "")
+            short_pt = pt if len(pt) <= 14 else pt[:12].rstrip() + "…"
+            mode_label = f"词卡复盘 · {short_pt}" if phase == "active" else f"连接词卡 · {short_pt}"
+        elif phase == "active":
             mode_label = "Omni 视频通话" if is_omni else "Audio 对话中"
         else:
             mode_label = "Omni 视频连接中..." if is_omni else "Audio 连接中..."
@@ -768,13 +890,19 @@ class MokuDeviceApp:
 
         # Bottom hint + prominent Stop button
         if phase == "active":
-            hint = "镜头已开启 · 举起物体给 Moku 看" if is_omni else "拖转/戳戳 Moku · 说中文会生气"
+            if isinstance(practice_card, dict) and practice_card.get("term"):
+                hint = "正在复盘上次情境 · 拖转/戳戳 Moku"
+            else:
+                hint = "镜头已开启 · 举起物体给 Moku 看" if is_omni else "拖转/戳戳 Moku · 说中文会生气"
         else:
             hint = "正在连接 MiniCPM-o 5..."
         canvas.draw_string(24, 420, hint, c["muted"], scale=0.56 if is_omni else 0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
         self._draw_button(RECT_BTN_STOP_SESSION, "结束对话", stop_fill, c["white"], scale=0.80)
+
+        # Cute cartoon capture FX overlay (NO extra button — 100% voice-driven)
+        self._draw_card_capture_fx(now)
 
     def _render_controls(self, snap: dict[str, Any]) -> None:
         c = self.c
@@ -880,39 +1008,83 @@ class MokuDeviceApp:
 
         cx, cy, cw, ch = RECT_CARD_BOX
         center_x = cx + cw // 2
-        _draw_box(canvas, RECT_CARD_BOX, c["card"], border=c["border"], border_w=2)
+        card_fill = c["surface_press"] if self._pressed_btn == "chat_card" else c["card"]
+        card_border = c["flame"] if self._pressed_btn == "chat_card" else c["border"]
+        _draw_box(canvas, RECT_CARD_BOX, card_fill, border=card_border, border_w=2)
 
-        _draw_centered_text(canvas, self.image, center_x, cy + 20, "少说中式表达 (Chinglish)", c["muted"], 0.56)
-        ch_lines = _wrap_text(self.image, card["chinglish"], cw - 52, 0.80, max_lines=2)
-        yy = cy + 56
-        for line in ch_lines:
-            _draw_centered_text(canvas, self.image, center_x, yy, line, c["muted"], 0.80)
-            yy += 30
+        kind = str(card.get("kind") or "chinglish")
+        if kind in ("vocab", "stuck"):
+            badge_txt = "最近聊天生词" if kind == "vocab" else "上次卡壳表达"
+            badge_col = c["flame"] if kind == "vocab" else c["charcoal"]
+            _draw_box(canvas, (center_x - 84, cy + 16, 168, 28), c["flame_soft"] if kind == "vocab" else c["surface"], border=badge_col, border_w=1)
+            _draw_centered_text(canvas, self.image, center_x, cy + 20, badge_txt, badge_col, 0.54)
 
-        div_y = cy + 128
-        canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
+            term_text = str(card.get("term") or card.get("native") or "")
+            t_scale = 1.18
+            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
+                t_scale = 0.98
+            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
+                t_scale = 0.84
+            t_lines = _wrap_text(self.image, term_text, cw - 52, t_scale, max_lines=2)
+            ty = cy + 68 if len(t_lines) == 1 else cy + 54
+            for line in t_lines:
+                _draw_centered_text(canvas, self.image, center_x, ty, line, c["ink"], t_scale)
+                ty += int(30 * t_scale) + 8
 
-        _draw_centered_text(canvas, self.image, center_x, div_y + 18, "地道说法 (Native)", c["flame"], 0.58)
-        native_text = card["native"]
-        n_scale = 1.08
-        if _text_size(self.image, native_text, n_scale)[0] > cw - 48:
-            n_scale = 0.94
-        n_lines = _wrap_text(self.image, native_text, cw - 48, n_scale, max_lines=2)
-        ny = div_y + 58 if len(n_lines) == 1 else div_y + 46
-        for line in n_lines:
-            _draw_centered_text(canvas, self.image, center_x, ny, line, c["ink"], n_scale)
-            ny += int(30 * n_scale) + 8
+            zh_text = str(card.get("meaning_zh") or card.get("tip") or "")
+            zh_lines = _wrap_text(self.image, zh_text, cw - 56, 0.78, max_lines=2)
+            zy = cy + 132 if len(t_lines) == 1 else cy + 138
+            for line in zh_lines:
+                _draw_centered_text(canvas, self.image, center_x, zy, line, c["flame"], 0.78)
+                zy += 28
 
-        tip_lines = _wrap_text(self.image, card["tip"], cw - 60, 0.66, max_lines=2)
-        ty = cy + ch - 26 - len(tip_lines) * 24
-        for line in tip_lines:
-            _draw_centered_text(canvas, self.image, center_x, ty, line, c["muted"], 0.66)
-            ty += 24
+            div_y = cy + 196
+            canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
 
+            _draw_centered_text(canvas, self.image, center_x, div_y + 12, "上次聊天情境", c["muted"], 0.50)
+            ctx_text = str(card.get("context") or card.get("chinglish") or "")
+            ctx_quoted = f"“{ctx_text}”" if ctx_text and not ctx_text.startswith(("“", '"')) else ctx_text
+            ctx_lines = _wrap_text(self.image, ctx_quoted, cw - 56, 0.62, max_lines=2)
+            qy = div_y + 38
+            for line in ctx_lines:
+                _draw_centered_text(canvas, self.image, center_x, qy, line, c["ink"], 0.62)
+                qy += 23
+        else:
+            _draw_centered_text(canvas, self.image, center_x, cy + 18, "少说中式表达 (Chinglish)", c["muted"], 0.56)
+            ch_lines = _wrap_text(self.image, card["chinglish"], cw - 52, 0.78, max_lines=2)
+            yy = cy + 52
+            for line in ch_lines:
+                _draw_centered_text(canvas, self.image, center_x, yy, line, c["muted"], 0.78)
+                yy += 28
+
+            div_y = cy + 122
+            canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
+
+            _draw_centered_text(canvas, self.image, center_x, div_y + 14, "地道说法 (Native)", c["flame"], 0.58)
+            native_text = card["native"]
+            n_scale = 1.06
+            if _text_size(self.image, native_text, n_scale)[0] > cw - 48:
+                n_scale = 0.92
+            n_lines = _wrap_text(self.image, native_text, cw - 48, n_scale, max_lines=2)
+            ny = div_y + 52 if len(n_lines) == 1 else div_y + 42
+            for line in n_lines:
+                _draw_centered_text(canvas, self.image, center_x, ny, line, c["ink"], n_scale)
+                ny += int(30 * n_scale) + 8
+
+            tip_lines = _wrap_text(self.image, card["tip"], cw - 60, 0.64, max_lines=2)
+            ty = cy + ch - 52 - len(tip_lines) * 23
+            for line in tip_lines:
+                _draw_centered_text(canvas, self.image, center_x, ty, line, c["muted"], 0.64)
+                ty += 23
+
+        _draw_centered_text(canvas, self.image, center_x, cy + ch - 28, "点击卡片直接和 Moku 聊这个 ▸", c["flame"], 0.48)
+
+        chat_fill = c["flame_press"] if self._pressed_btn == "chat_card" else c["flame"]
         master_fill = c["sage_press"] if self._pressed_btn == "master" else c["sage"]
         next_fill = c["surface_press"] if self._pressed_btn == "next" else c["surface"]
-        self._draw_button(RECT_BTN_MASTER, "记住了", master_fill, c["white"], scale=0.80)
-        self._draw_button(RECT_BTN_NEXT, "下一张", next_fill, c["ink"], border=c["border"], scale=0.80)
+        self._draw_button(RECT_BTN_CHAT_CARD, "聊这个", chat_fill, c["white"], scale=0.78)
+        self._draw_button(RECT_BTN_MASTER, "记住了", master_fill, c["white"], scale=0.76)
+        self._draw_button(RECT_BTN_NEXT, "下一张", next_fill, c["ink"], border=c["border"], scale=0.76)
 
     def run(self) -> int:
         escape_launcher_cgroup()
@@ -941,6 +1113,15 @@ class MokuDeviceApp:
                 if cur_poke_seq != self._last_poke_seq:
                     self._last_poke_seq = cur_poke_seq
                     self.moku3d.on_poke(t0)
+
+                cur_cap_seq = int(snap_cur.get("card_capture_seq") or 0)
+                if cur_cap_seq != self._last_capture_seq:
+                    self._last_capture_seq = cur_cap_seq
+                    self._capture_anim_start = t0
+                    self._capture_anim_term = str(snap_cur.get("card_capture_term") or "")
+                    self.moku3d.note_activity(t0)
+                    if hasattr(self.moku3d, "_shear_vel"):
+                        self.moku3d._shear_vel += 4.5
 
                 mode_cur = snap_cur["mode"]
                 ctrl_open = bool(snap_cur.get("controls_open", False))

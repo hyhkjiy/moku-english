@@ -258,6 +258,85 @@ class TestMokuBridgeServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(body["controls_open"])
 
+    def test_vocab_card_capture_fx_chat_logs_and_practice_card(self) -> None:
+        # Record a turn in date-archived local chat_logs
+        self.state.begin_session_log("audio")
+        self.state.record_chat_turn("moku", "Coffee sounds like a great pick-me-up.", gap_s=1.5)
+        self.state.record_chat_turn("moku", "Maybe try switching to decaf after dinner?", gap_s=7.2)
+
+        # Save vocab card via tool endpoint -> triggers cartoon capture seq WITHOUT changing mood
+        mood_before = self.state.snapshot()["mood"]
+        code, vres, n = self._post(
+            "/tools/save_vocab_card",
+            {
+                "term": "pick-me-up",
+                "meaning_zh": "提神饮品",
+                "context": "Coffee sounds like a great pick-me-up.",
+                "kind": "vocab",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(vres["ok"])
+        self.assertGreaterEqual(vres["card_capture_seq"], 1)
+        self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+        self.assertEqual(self.state.snapshot()["mood"], mood_before)
+
+        # Verify card is first in deck with kind='vocab'
+        top = self.state.current_flashcard()
+        self.assertEqual(top["kind"], "vocab")
+        self.assertEqual(top["term"], "pick-me-up")
+        self.assertEqual(top["meaning_zh"], "提神饮品")
+
+        # Dedupe same unmastered vocab card
+        code2, vres2, _ = self._post(
+            "/tools/save_vocab_card",
+            {"term": "Pick-Me-Up", "meaning_zh": "提神的饮品"},
+        )
+        self.assertEqual(code2, 200)
+        self.assertEqual(vres2["card_id"], vres["card_id"])
+
+        # Query archived chat logs via tool + GET endpoint
+        code, cres, n = self._post("/tools/get_recent_chats", {"query": "decaf", "days": 7, "limit": 4})
+        self.assertEqual(code, 200)
+        self.assertEqual(cres["count"], 1)
+        self.assertIn("decaf", cres["entries"][0]["text"])
+        self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+        code, gres, _ = self._get("/chat_logs?q=coffee")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(gres["count"], 1)
+
+        # Practice card populates get_today_mission and includes recent excerpt
+        self.state.set_practice_card(top)
+        code, mission, n = self._post("/tools/get_today_mission", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(mission["practice_card"]["term"], "pick-me-up")
+        self.assertTrue(mission["practice_card"]["excerpt"])
+        self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+        # Trigger capture FX via /control
+        seq_prev = self.state.snapshot()["card_capture_seq"]
+        code, fxres, _ = self._post("/control", {"action": "trigger_capture_fx", "term": "cozy vibe"})
+        self.assertEqual(code, 200)
+        self.assertEqual(fxres["card_capture_seq"], seq_prev + 1)
+
+        # Check chat_logs file exists with 0o600 permissions
+        log_files = list((self.state.chat_logs_dir).glob("*.jsonl"))
+        self.assertEqual(len(log_files), 1)
+        self.assertEqual(log_files[0].stat().st_mode & 0o777, 0o600)
+
+        # finish_session accepts missed_cards
+        code, fin, _ = self._post(
+            "/tools/finish_session",
+            {
+                "summary": "Coffee practice",
+                "mode": "audio",
+                "missed_cards": [{"term": "cozy vibe", "meaning_zh": "温馨氛围", "kind": "vocab"}],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(fin["missed_saved"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

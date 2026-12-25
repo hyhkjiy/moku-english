@@ -21,8 +21,10 @@ DEFAULT_PROMPT = SCRIPT_DIR / "task_prompt.txt"
 DEFAULT_TOOLS = SCRIPT_DIR / "tools.template.json"
 DEFAULT_SYSTEM_CONFIGS = Path("/boot/configs")
 DEFAULT_VOLUME_SCALE = 0.3
-MAX_O5_OUTPUT_VOLUME = 30
+MIN_O5_OUTPUT_VOLUME = 10
+MAX_O5_OUTPUT_VOLUME = 20
 DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
+DEFAULT_GATE_TAIL_MS = 350
 
 SPEED_DIRECTIVES = {
     "slow": "Speaking pace: SLOW (0.8x). Speak slowly, clearly, and distinctly with brief pauses between phrases, using simple everyday words.",
@@ -89,6 +91,7 @@ def map_ui_volume_to_o5(
     ui_volume: int,
     scale: float = DEFAULT_VOLUME_SCALE,
     max_output: int = MAX_O5_OUTPUT_VOLUME,
+    min_output: int = MIN_O5_OUTPUT_VOLUME,
 ) -> int:
     """Map UI/system volume (0-100) into O5 Harness AEC-safe outputVolume range."""
     v = max(0, min(100, int(ui_volume)))
@@ -99,7 +102,7 @@ def map_ui_volume_to_o5(
     except (TypeError, ValueError):
         s_val = DEFAULT_VOLUME_SCALE
     s = s_val if (0.0 < s_val <= 1.0) else DEFAULT_VOLUME_SCALE
-    return max(1, min(int(max_output), int(round(v * s))))
+    return max(int(min_output), min(int(max_output), int(round(v * s))))
 
 
 def _o5_running() -> bool:
@@ -122,6 +125,10 @@ def build_config(
     log_file: str = DEFAULT_LOG,
     residual_echo_guard: bool = True,
     mic_duck_while_playing: float = DEFAULT_MIC_DUCK_WHILE_PLAYING,
+    mic_gate_while_playing: bool = True,
+    gate_tail_ms: int = DEFAULT_GATE_TAIL_MS,
+    echo_trace: bool = True,
+    log_level: str = "debug",
     camera_feeder_path: str = "",
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base_cfg)
@@ -149,16 +156,17 @@ def build_config(
 
     audio["outputVolume"] = max(0, min(100, int(volume)))
     audio["echoCancel"] = True
+    audio["micGateWhilePlaying"] = bool(mic_gate_while_playing)
+    audio["gateTailMs"] = max(0, int(gate_tail_ms))
     audio["residualEchoGuard"] = bool(residual_echo_guard)
     audio["micDuckWhilePlaying"] = max(0.0, min(1.0, float(mic_duck_while_playing)))
-    audio["micGateWhilePlaying"] = False
+    audio["echoTrace"] = bool(echo_trace)
     video["enabled"] = fg["mode"] != "audio"
     if camera_feeder_path:
         cfg.setdefault("device", {})["cameraFeederPath"] = str(camera_feeder_path)
 
     log_cfg["file"] = log_file
-    if not log_cfg.get("level"):
-        log_cfg["level"] = "info"
+    log_cfg["level"] = str(log_level or "debug")
 
     base_bridge = bridge_url.rstrip("/")
     patched_tools: list[dict[str, Any]] = []

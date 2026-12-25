@@ -141,8 +141,26 @@ class MokuStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chat_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_key TEXT UNIQUE NOT NULL,
+                    log_date TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    topic TEXT DEFAULT '',
+                    turns_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # Safe idempotent migration for pre-existing SQLite DBs missing vocab columns
+            cols = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(tips)").fetchall()
+            }
+            if "kind" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN kind TEXT DEFAULT 'chinglish'")
+            if "source_session" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN source_session TEXT DEFAULT ''")
             self._conn.commit()
 
     def _seed_if_empty(self) -> None:
@@ -189,8 +207,18 @@ class MokuStore:
         )
 
     def _row_to_tip(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        kind = str(row["kind"] if "kind" in keys and row["kind"] else "chinglish")
+        if kind not in ("vocab", "stuck", "chinglish"):
+            kind = "chinglish"
+        source_session = str(row["source_session"] if "source_session" in keys and row["source_session"] else "")
         return {
             "id": row["id"],
+            "kind": kind,
+            "term": row["native_way"],
+            "meaning_zh": row["reason"],
+            "context": row["user_said"],
+            "source_session": source_session,
             "user_said": row["user_said"],
             "chinglish": row["user_said"],
             "native_way": row["native_way"],
@@ -200,6 +228,23 @@ class MokuStore:
             "mastered": bool(row["mastered"]),
             "created_at": row["created_at"],
             "mastered_at": row["mastered_at"],
+        }
+
+    def _row_to_chat_log(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            turns = json.loads(row["turns_json"] or "[]")
+            if not isinstance(turns, list):
+                turns = []
+        except Exception:
+            turns = []
+        return {
+            "id": int(row["id"]),
+            "session_key": str(row["session_key"]),
+            "log_date": str(row["log_date"]),
+            "mode": str(row["mode"]),
+            "topic": str(row["topic"] or ""),
+            "turns": turns,
+            "created_at": str(row["created_at"]),
         }
 
     def _row_to_topic(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -240,12 +285,19 @@ class MokuStore:
             }
         return self._row_to_topic(row)
 
+    def _kind_label(self, kind: str) -> str:
+        if kind == "vocab":
+            return "生词"
+        if kind == "stuck":
+            return "卡壳"
+        return "纠错"
+
     def write_notebook_md(self) -> Path:
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         path = self.vault_dir / "chinglish-notebook.md"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM tips ORDER BY mastered ASC, created_at DESC"
+                "SELECT * FROM tips ORDER BY mastered ASC, (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC, created_at DESC"
             ).fetchall()
             streak = int(self._get_meta_locked("streak_days") or 0)
             lines = [
@@ -256,15 +308,17 @@ class MokuStore:
                 f"total_tips: {len(rows)}",
                 "---",
                 "",
-                "# Moku English — 中式英语纠错本",
+                "# Moku English — 聊天生词与纠错本",
                 "",
-                "| 你说的 (Chinglish) | 地道表达 (Native) | 解析 | 状态 |",
-                "|---|---|---|---|",
+                "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
+                "|---|---|---|---|---|",
             ]
             for r in rows:
+                keys = r.keys()
+                kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
                 status = "已掌握" if r["mastered"] else "待复习"
                 lines.append(
-                    f"| {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
+                    f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
                 )
             lines.append("")
             tmp = path.with_suffix(".tmp")
@@ -287,7 +341,7 @@ class MokuStore:
                 (f"{day}%",),
             ).fetchall()
             recent_tips = self._conn.execute(
-                "SELECT * FROM tips ORDER BY created_at DESC LIMIT 12"
+                "SELECT * FROM tips ORDER BY (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC, created_at DESC LIMIT 12"
             ).fetchall()
             topic = self._active_topic_locked()
             lines = [
@@ -324,16 +378,18 @@ class MokuStore:
 
             lines.extend(
                 [
-                    "## 最近纠错表达",
+                    "## 最近生词与纠错",
                     "",
-                    "| 你说的 (Chinglish) | 地道表达 (Native) | 解析 | 状态 |",
-                    "|---|---|---|---|",
+                    "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
+                    "|---|---|---|---|---|",
                 ]
             )
             for r in recent_tips:
+                keys = r.keys()
+                kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
                 status = "已掌握" if r["mastered"] else "待复习"
                 lines.append(
-                    f"| {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
+                    f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
                 )
             lines.append("")
             tmp = path.with_suffix(".tmp")
@@ -441,7 +497,13 @@ class MokuStore:
     def list_flashcards(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM tips ORDER BY mastered ASC, created_at DESC"
+                """
+                SELECT * FROM tips
+                ORDER BY
+                    mastered ASC,
+                    (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
+                    created_at DESC
+                """
             ).fetchall()
             return [self._row_to_tip(r) for r in rows]
 
@@ -464,29 +526,182 @@ class MokuStore:
             self.write_notebook_md()
             return self._row_to_tip(updated)
 
-    def add_tip(self, user_said: str, native_way: str, reason: str = "") -> dict[str, Any]:
+    def add_tip(
+        self,
+        user_said: str,
+        native_way: str,
+        reason: str = "",
+        kind: str = "chinglish",
+        source_session: str = "",
+    ) -> dict[str, Any]:
+        norm_kind = str(kind or "chinglish").strip().lower()
+        if norm_kind not in ("vocab", "stuck", "chinglish"):
+            norm_kind = "chinglish"
         said = _clean_text(user_said, max_len=160)
         native = _clean_text(native_way, max_len=160)
         why = _clean_text(reason, max_len=120)
-        if not said or not native:
+        src_sess = _clean_text(source_session, max_len=80)
+        if norm_kind in ("vocab", "stuck"):
+            if not native:
+                raise ValueError("term is required")
+            if not said:
+                said = "来自最近对话"
+        elif not said or not native:
             raise ValueError("user_said and native_way are required")
-        tip_id = f"tip_{int(time.time() * 1000)}"
+
+        today_str = dt.date.today().isoformat()
         now = _now_iso()
         with self._lock:
-            # Ensure unique id even within the same millisecond
+            # Deduplicate identical unmastered card added in the same session or same day
+            existing = self._conn.execute(
+                """
+                SELECT * FROM tips
+                WHERE mastered = 0 AND COALESCE(kind, 'chinglish') = ? AND lower(native_way) = lower(?)
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (norm_kind, native),
+            ).fetchone()
+            if existing is not None:
+                ex_day = str(existing["created_at"] or "")[:10]
+                ex_sess = str(existing["source_session"] or "")
+                same_scope = (src_sess and ex_sess == src_sess) or (ex_day == today_str)
+                if same_scope:
+                    new_reason = why or str(existing["reason"] or "")
+                    new_said = said if said != "来自最近对话" else str(existing["user_said"] or said)
+                    new_sess = src_sess or ex_sess
+                    self._conn.execute(
+                        """
+                        UPDATE tips
+                        SET user_said = ?, reason = ?, source_session = ?
+                        WHERE id = ?
+                        """,
+                        (new_said, new_reason, new_sess, existing["id"]),
+                    )
+                    self._conn.commit()
+                    updated = self._conn.execute("SELECT * FROM tips WHERE id = ?", (existing["id"],)).fetchone()
+                    self.write_notebook_md()
+                    return self._row_to_tip(updated)
+
+            tip_id = f"{norm_kind}_{int(time.time() * 1000)}" if norm_kind in ("vocab", "stuck") else f"tip_{int(time.time() * 1000)}"
             while self._conn.execute("SELECT 1 FROM tips WHERE id = ?", (tip_id,)).fetchone():
                 tip_id += "x"
+            default_why = "来自最近对话" if norm_kind in ("vocab", "stuck") else "来自日常对话纠错"
             self._conn.execute(
                 """
-                INSERT INTO tips (id, user_said, native_way, reason, mastered, created_at)
-                VALUES (?, ?, ?, ?, 0, ?)
+                INSERT INTO tips (id, user_said, native_way, reason, mastered, created_at, kind, source_session)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?)
                 """,
-                (tip_id, said, native, why or "来自日常对话纠错", now),
+                (tip_id, said, native, why or default_why, now, norm_kind, src_sess),
             )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM tips WHERE id = ?", (tip_id,)).fetchone()
             self.write_notebook_md()
             return self._row_to_tip(row)
+
+    def add_vocab_card(
+        self,
+        term: str,
+        meaning_zh: str,
+        context: str = "",
+        kind: str = "vocab",
+        source_session: str = "",
+    ) -> dict[str, Any]:
+        norm_kind = str(kind or "vocab").strip().lower()
+        if norm_kind not in ("vocab", "stuck", "chinglish"):
+            norm_kind = "vocab"
+        clean_term = _clean_text(term, max_len=100)
+        clean_meaning = _clean_text(meaning_zh, max_len=120)
+        if not clean_term:
+            raise ValueError("term is required")
+        if not clean_meaning:
+            raise ValueError("meaning_zh is required")
+        clean_ctx = _clean_text(context, max_len=160) or "来自最近对话"
+        return self.add_tip(
+            user_said=clean_ctx,
+            native_way=clean_term,
+            reason=clean_meaning,
+            kind=norm_kind,
+            source_session=source_session,
+        )
+
+    def save_chat_log(
+        self,
+        session_key: str,
+        mode: str,
+        turns: list[dict[str, Any]],
+        topic: str = "",
+        log_date: str | None = None,
+    ) -> dict[str, Any]:
+        clean_key = _clean_text(session_key, max_len=80)
+        if not clean_key:
+            raise ValueError("session_key is required")
+        clean_mode = str(mode or "audio").strip().lower()
+        if clean_mode not in ("audio", "omni"):
+            clean_mode = "audio"
+        day = _clean_text(log_date, max_len=16) or dt.date.today().isoformat()
+        clean_topic = _clean_text(topic, max_len=160)
+        sanitized: list[dict[str, Any]] = []
+        for t in (turns or [])[:200]:
+            if not isinstance(t, dict):
+                continue
+            txt = _clean_text(t.get("text"), max_len=420)
+            if not txt:
+                continue
+            try:
+                gap_s = round(max(0.0, float(t.get("gap_s") or 0.0)), 1)
+            except (TypeError, ValueError):
+                gap_s = 0.0
+            sanitized.append(
+                {
+                    "ts": _clean_text(t.get("ts"), max_len=40) or _now_iso(),
+                    "speaker": _clean_text(t.get("speaker") or "moku", max_len=24).lower(),
+                    "text": txt,
+                    "gap_s": gap_s,
+                    "interrupted": bool(t.get("interrupted", False)),
+                }
+            )
+        turns_json = json.dumps(sanitized, ensure_ascii=False)
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO chat_logs (session_key, log_date, mode, topic, turns_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    mode = excluded.mode,
+                    topic = CASE WHEN excluded.topic != '' THEN excluded.topic ELSE chat_logs.topic END,
+                    turns_json = excluded.turns_json
+                """,
+                (clean_key, day, clean_mode, clean_topic, turns_json, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM chat_logs WHERE session_key = ?", (clean_key,)).fetchone()
+            return self._row_to_chat_log(row)
+
+    def query_chat_logs(self, days: int = 7, limit: int = 8, query: str = "") -> list[dict[str, Any]]:
+        days_n = max(1, min(365, int(days or 7)))
+        limit_n = max(1, min(50, int(limit or 8)))
+        q = str(query or "").strip().lower()
+        cutoff = (dt.date.today() - dt.timedelta(days=days_n - 1)).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chat_logs WHERE log_date >= ? ORDER BY log_date DESC, id DESC",
+                (cutoff,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                entry = self._row_to_chat_log(r)
+                if q:
+                    in_topic = q in entry["topic"].lower()
+                    matched_turns = [t for t in entry["turns"] if q in str(t.get("text") or "").lower()]
+                    if not in_topic and not matched_turns:
+                        continue
+                    if matched_turns:
+                        entry["matched_turns"] = matched_turns[:4]
+                out.append(entry)
+                if len(out) >= limit_n:
+                    break
+            return out
 
     def finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any]:
         clean_summary = _clean_text(summary, max_len=280)
@@ -546,7 +761,15 @@ class MokuStore:
             ]
             tips = [
                 self._row_to_tip(r)
-                for r in self._conn.execute("SELECT * FROM tips ORDER BY mastered ASC, created_at DESC").fetchall()
+                for r in self._conn.execute(
+                    """
+                    SELECT * FROM tips
+                    ORDER BY
+                        mastered ASC,
+                        (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
+                        created_at DESC
+                    """
+                ).fetchall()
             ]
             vault_files = sorted(p.name for p in self.vault_dir.glob("*.md"))
             mastered_count = sum(1 for t in tips if t["mastered"])
