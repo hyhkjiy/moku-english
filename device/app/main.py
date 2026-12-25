@@ -70,6 +70,8 @@ RECT_BTN_AUDIO = (24, 396, 186, 68)
 RECT_BTN_OMNI = (227, 396, 186, 68)
 RECT_BTN_CARD = (430, 396, 186, 68)
 RECT_CARD_BOX = (24, 54, 592, 328)
+CARD_GAP = 14
+CARD_STRIDE = RECT_CARD_BOX[2] + CARD_GAP  # 606
 RECT_BTN_CHAT_CARD = (24, 396, 214, 68)
 RECT_BTN_MASTER = (250, 396, 178, 68)
 RECT_BTN_NEXT = (440, 396, 176, 68)
@@ -353,6 +355,168 @@ class FrameCache:
         return loaded
 
 
+class CardSwipeController:
+    """Pure-Python horizontal drag/flick physics for swipeable flashcards."""
+
+    def __init__(
+        self,
+        stride: int = CARD_STRIDE,
+        dist_threshold: float = 90.0,
+        vel_threshold: float = 380.0,
+        min_flick_dist: float = 24.0,
+        deadzone_px: float = 6.0,
+        omega: float = 18.0,
+    ) -> None:
+        self.stride = float(stride)
+        self.dist_threshold = float(dist_threshold)
+        self.vel_threshold = float(vel_threshold)
+        self.min_flick_dist = float(min_flick_dist)
+        self.deadzone_px = float(deadzone_px)
+        self.omega = float(omega)
+
+        self.offset_x = 0.0
+        self.vel_x = 0.0
+        self.dragging = False
+        self._can_swipe = True
+        self._locked = False
+        self._start_x = 0
+        self._base_offset = 0.0
+        self._lock_x = 0
+        self._last_x = 0
+        self._samples: list[tuple[float, int]] = []
+        self._last_tick_at: float | None = None
+
+    def reset(self) -> None:
+        self.offset_x = 0.0
+        self.vel_x = 0.0
+        self.dragging = False
+        self._can_swipe = True
+        self._locked = False
+        self._start_x = 0
+        self._base_offset = 0.0
+        self._lock_x = 0
+        self._last_x = 0
+        self._samples.clear()
+        self._last_tick_at = None
+
+    def on_down(self, x: int, y: int, now: float, can_swipe: bool = True) -> None:
+        xi = int(x)
+        self.dragging = True
+        self._can_swipe = bool(can_swipe)
+        self._start_x = xi
+        self._last_x = xi
+        self._base_offset = self.offset_x
+        self.vel_x = 0.0
+        self._samples = [(now, xi)]
+        self._last_tick_at = now
+        if abs(self.offset_x) > 1.5:
+            self._locked = True
+            self._lock_x = xi
+        else:
+            self._locked = False
+            self._lock_x = xi
+
+    def on_move(self, x: int, y: int, now: float) -> None:
+        if not self.dragging:
+            return
+        xi = int(x)
+        self._last_x = xi
+        self._samples.append((now, xi))
+        cutoff = now - 0.14
+        trimmed = [s for s in self._samples if s[0] >= cutoff]
+        if len(trimmed) < 2 and len(self._samples) >= 2:
+            trimmed = self._samples[-2:]
+        self._samples = trimmed[-8:]
+
+        if not self._locked:
+            if abs(xi - self._start_x) < self.deadzone_px:
+                return
+            self._locked = True
+            self._lock_x = xi
+
+        if self._can_swipe:
+            limit = max(24.0, self.stride - 24.0)
+            self.offset_x = max(-limit, min(limit, self._base_offset + (xi - self._lock_x)))
+        else:
+            self.offset_x = max(-64.0, min(64.0, (xi - self._lock_x) * 0.25))
+
+    def on_up(self, now: float) -> int:
+        if not self.dragging:
+            return 0
+        vx = 0.0
+        if len(self._samples) >= 2:
+            t_last, x_last = self._samples[-1]
+            t_ref, x_ref = self._samples[0]
+            for ts, xs in self._samples:
+                if t_last - ts <= 0.12:
+                    t_ref, x_ref = ts, xs
+                    break
+            dt = t_last - t_ref
+            if dt >= 0.008:
+                vx = max(-2200.0, min(2200.0, (x_last - x_ref) / dt))
+
+        total_dx = self._last_x - self._start_x
+        step = 0
+        if self._can_swipe and (
+            self.offset_x <= -self.dist_threshold
+            or (vx <= -self.vel_threshold and total_dx <= -self.min_flick_dist)
+        ):
+            step = 1
+            self.offset_x += self.stride
+            self.vel_x = min(0.0, vx)
+        elif self._can_swipe and (
+            self.offset_x >= self.dist_threshold
+            or (vx >= self.vel_threshold and total_dx >= self.min_flick_dist)
+        ):
+            step = -1
+            self.offset_x -= self.stride
+            self.vel_x = max(0.0, vx)
+        else:
+            self.vel_x = vx * 0.35
+
+        self.dragging = False
+        self._locked = False
+        self._last_tick_at = now
+        self._samples.clear()
+        return step
+
+    def animate_step(self, step: int, now: float) -> None:
+        s = 1 if step > 0 else (-1 if step < 0 else 0)
+        if s == 0:
+            return
+        self.dragging = False
+        self._locked = False
+        self._samples.clear()
+        self.offset_x = max(-self.stride, min(self.stride, self.offset_x + s * self.stride))
+        self.vel_x = -s * 320.0
+        self._last_tick_at = now
+
+    def tick(self, now: float) -> float:
+        if self.dragging:
+            self._last_tick_at = now
+            return self.offset_x
+        if abs(self.offset_x) < 1.5 and abs(self.vel_x) < 25.0:
+            self.offset_x = 0.0
+            self.vel_x = 0.0
+            self._last_tick_at = now
+            return 0.0
+        if self._last_tick_at is None:
+            dt = 0.016
+        else:
+            dt = max(0.004, min(0.08, now - self._last_tick_at))
+        self._last_tick_at = now
+        omega = self.omega
+        e = math.exp(-omega * dt)
+        c1 = self.offset_x
+        c2 = self.vel_x + omega * c1
+        self.offset_x = (c1 + c2 * dt) * e
+        self.vel_x = (c2 - omega * (c1 + c2 * dt)) * e
+        if abs(self.offset_x) < 1.5 and abs(self.vel_x) < 25.0:
+            self.offset_x = 0.0
+            self.vel_x = 0.0
+        return self.offset_x
+
+
 class MokuDeviceApp:
     def __init__(self) -> None:
         from maix import app, display, image, touchscreen
@@ -374,12 +538,13 @@ class MokuDeviceApp:
             server_client=self.server_client,
             initial_volume=init_vol,
         )
+        self.vision_service = VisionSnapshotService()
         self.o5_runner = O5Runner(
             state=self.state,
             default_config=Path(self.server_client.o5_config_path),
             default_log=DEFAULT_DATA_DIR / "o5_harness.log",
+            vision_service=self.vision_service,
         )
-        self.vision_service = VisionSnapshotService()
         self.bridge = MokuBridgeServer(
             self.state,
             o5_runner=self.o5_runner,
@@ -427,6 +592,8 @@ class MokuDeviceApp:
         self._cur_mood = ""
         self._frame_idx = 0
         self._frame_next_at = 0.0
+        self._card_swipe = CardSwipeController(stride=CARD_STRIDE)
+        self._card_img_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 
     def _request_stop(self, _signum=None, _frame=None) -> None:
         self._stop_requested = True
@@ -468,7 +635,7 @@ class MokuDeviceApp:
         if mode == "flashcard":
             if in_rect(x, y, RECT_BACK):
                 return "back"
-            if in_rect(x, y, RECT_BTN_CHAT_CARD) or in_rect(x, y, RECT_CARD_BOX):
+            if in_rect(x, y, RECT_BTN_CHAT_CARD):
                 return "chat_card"
             if in_rect(x, y, RECT_BTN_MASTER):
                 return "master"
@@ -516,14 +683,20 @@ class MokuDeviceApp:
                 res = self.state.toggle_mute()
                 self.o5_runner.apply_live_volume(res["volume"])
         elif btn == "back":
+            self._card_swipe.reset()
             self.state.set_mode("desk")
         elif btn == "open_card":
+            self._card_swipe.reset()
             self.state.set_mode("flashcard")
         elif btn == "next":
-            self.state.next_flashcard()
+            card = self.state.next_flashcard()
+            if int(card.get("total") or 0) > 1:
+                self._card_swipe.animate_step(1, time.monotonic())
         elif btn == "master":
+            self._card_swipe.reset()
             self.state.master_current_flashcard()
         elif btn == "chat_card":
+            self._card_swipe.reset()
             card = self.state.current_flashcard()
             self.o5_runner.start(mode="audio", practice_card=card)
         elif btn == "audio":
@@ -989,7 +1162,7 @@ class MokuDeviceApp:
 
         # Volume section
         canvas.draw_string(cx + 24, cy + 16, "音量", c["ink"], scale=0.64, wrap=False)
-        vol_hint = "通话中实时生效" if in_session else "双向同步系统音量"
+        vol_hint = "通话中实时生效 · 英文语音可调" if in_session else "双向同步系统音量"
         vhw, _ = _text_size(self.image, vol_hint, 0.52)
         canvas.draw_string(cx + cw - vhw - 24, cy + 20, vol_hint, c["muted"], scale=0.52, wrap=False)
 
@@ -1019,7 +1192,7 @@ class MokuDeviceApp:
 
         # Speed section
         canvas.draw_string(cx + 24, div_y + 14, "语速", c["ink"], scale=0.64, wrap=False)
-        spd_hint = '下次对话生效 · 可说 "Speak slower"' if in_session else "开聊时自动注入人设节奏"
+        spd_hint = '下轮自动生效 · 英文说 "Speak slower"' if in_session else "开聊时自动注入人设节奏"
         shw, _ = _text_size(self.image, spd_hint, 0.50)
         canvas.draw_string(cx + cw - shw - 24, div_y + 18, spd_hint, c["flame"] if (in_session and dirty) else c["muted"], scale=0.50, wrap=False)
 
@@ -1039,7 +1212,7 @@ class MokuDeviceApp:
 
         desc = SPEED_DESCS.get(speed, "")
         if in_session and dirty:
-            desc = "已切换语速，点左下「重连生效」立即应用"
+            desc = "已切换，下轮对话自动生效（也可左下重连）"
         _draw_centered_text(canvas, self.image, center_x, cy + 282, desc, c["muted"], 0.56)
 
         # Bottom action buttons
@@ -1055,7 +1228,116 @@ class MokuDeviceApp:
         done_fill = c["charcoal_press"] if self._pressed_btn == "ctrl_close" else c["charcoal"]
         self._draw_button(RECT_CTRL_DONE, done_lbl, done_fill, c["white"], scale=0.78)
 
-    def _render_flashcard(self, snap: dict[str, Any]) -> None:
+    def _render_card_surface(self, card: dict[str, Any]):
+        _, _, cw, ch = RECT_CARD_BOX
+        key = (
+            card.get("id"),
+            card.get("kind"),
+            card.get("term"),
+            card.get("meaning_zh"),
+            card.get("context"),
+            card.get("chinglish"),
+            card.get("native"),
+            card.get("tip"),
+            bool(card.get("mastered")),
+            int(card.get("total") or 0),
+        )
+        if key in self._card_img_cache:
+            self._card_img_cache.move_to_end(key)
+            return self._card_img_cache[key]
+
+        c = self.c
+        surf = self.image.Image(cw, ch, self.image.Format.FMT_RGB888)
+        center_x = cw // 2
+        _draw_box(surf, (0, 0, cw, ch), c["card"], border=c["border"], border_w=2)
+
+        kind = str(card.get("kind") or "chinglish")
+        if kind in ("vocab", "stuck"):
+            badge_txt = "最近聊天生词" if kind == "vocab" else "上次卡壳表达"
+            badge_col = c["flame"] if kind == "vocab" else c["charcoal"]
+            _draw_box(surf, (center_x - 84, 16, 168, 28), c["flame_soft"] if kind == "vocab" else c["surface"], border=badge_col, border_w=1)
+            _draw_centered_text(surf, self.image, center_x, 20, badge_txt, badge_col, 0.54)
+
+            term_text = str(card.get("term") or card.get("native") or "")
+            t_scale = 1.18
+            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
+                t_scale = 0.98
+            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
+                t_scale = 0.84
+            t_lines = _wrap_text(self.image, term_text, cw - 52, t_scale, max_lines=2)
+            ty = 68 if len(t_lines) == 1 else 54
+            for line in t_lines:
+                _draw_centered_text(surf, self.image, center_x, ty, line, c["ink"], t_scale)
+                ty += int(30 * t_scale) + 8
+
+            zh_text = str(card.get("meaning_zh") or card.get("tip") or "")
+            zh_lines = _wrap_text(self.image, zh_text, cw - 56, 0.78, max_lines=2)
+            zy = 132 if len(t_lines) == 1 else 138
+            for line in zh_lines:
+                _draw_centered_text(surf, self.image, center_x, zy, line, c["flame"], 0.78)
+                zy += 28
+
+            div_y = 196
+            surf.draw_line(42, div_y, cw - 42, div_y, c["border"], thickness=2)
+
+            _draw_centered_text(surf, self.image, center_x, div_y + 12, "上次聊天情境", c["muted"], 0.50)
+            ctx_text = str(card.get("context") or card.get("chinglish") or "")
+            ctx_quoted = f"“{ctx_text}”" if ctx_text and not ctx_text.startswith(("“", '"')) else ctx_text
+            ctx_lines = _wrap_text(self.image, ctx_quoted, cw - 56, 0.62, max_lines=2)
+            qy = div_y + 38
+            for line in ctx_lines:
+                _draw_centered_text(surf, self.image, center_x, qy, line, c["ink"], 0.62)
+                qy += 23
+        else:
+            _draw_centered_text(surf, self.image, center_x, 18, "少说中式表达 (Chinglish)", c["muted"], 0.56)
+            ch_lines = _wrap_text(self.image, card["chinglish"], cw - 52, 0.78, max_lines=2)
+            yy = 52
+            for line in ch_lines:
+                _draw_centered_text(surf, self.image, center_x, yy, line, c["muted"], 0.78)
+                yy += 28
+
+            div_y = 122
+            surf.draw_line(42, div_y, cw - 42, div_y, c["border"], thickness=2)
+
+            _draw_centered_text(surf, self.image, center_x, div_y + 14, "地道说法 (Native)", c["flame"], 0.58)
+            native_text = card["native"]
+            n_scale = 1.06
+            if _text_size(self.image, native_text, n_scale)[0] > cw - 48:
+                n_scale = 0.92
+            n_lines = _wrap_text(self.image, native_text, cw - 48, n_scale, max_lines=2)
+            ny = div_y + 52 if len(n_lines) == 1 else div_y + 42
+            for line in n_lines:
+                _draw_centered_text(surf, self.image, center_x, ny, line, c["ink"], n_scale)
+                ny += int(30 * n_scale) + 8
+
+            tip_lines = _wrap_text(self.image, card["tip"], cw - 60, 0.64, max_lines=2)
+            ty = ch - 52 - len(tip_lines) * 23
+            for line in tip_lines:
+                _draw_centered_text(surf, self.image, center_x, ty, line, c["muted"], 0.64)
+                ty += 23
+
+        hint = "◂ 左右滑动切换卡片 ▸" if int(card.get("total") or 0) > 1 else "点下方「聊这个」和 Moku 练习"
+        _draw_centered_text(surf, self.image, center_x, ch - 28, hint, c["muted"], 0.48)
+
+        self._card_img_cache[key] = surf
+        while len(self._card_img_cache) > 4:
+            self._card_img_cache.popitem(last=False)
+        return surf
+
+    def _blit_card_clipped(self, card_img, draw_x: int, draw_y: int) -> None:
+        _, _, cw, ch = RECT_CARD_BOX
+        vis_x0 = max(0, draw_x)
+        vis_x1 = min(W, draw_x + cw)
+        if vis_x1 <= vis_x0:
+            return
+        src_x = vis_x0 - draw_x
+        src_w = vis_x1 - vis_x0
+        if src_x == 0 and src_w == cw:
+            self.canvas.draw_image(vis_x0, draw_y, card_img)
+        else:
+            self.canvas.draw_image(vis_x0, draw_y, card_img.crop(src_x, 0, src_w, ch))
+
+    def _render_flashcard(self, snap: dict[str, Any], now: float | None = None) -> None:
         c = self.c
         canvas = self.canvas
         canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
@@ -1068,78 +1350,22 @@ class MokuDeviceApp:
         back_fill = c["surface_press"] if self._pressed_btn == "back" else c["surface"]
         self._draw_button(RECT_BACK, "返回", back_fill, c["ink"], border=c["border"], scale=0.58)
 
-        cx, cy, cw, ch = RECT_CARD_BOX
-        center_x = cx + cw // 2
-        card_fill = c["surface_press"] if self._pressed_btn == "chat_card" else c["card"]
-        card_border = c["flame"] if self._pressed_btn == "chat_card" else c["border"]
-        _draw_box(canvas, RECT_CARD_BOX, card_fill, border=card_border, border_w=2)
+        cx, cy, cw, _ = RECT_CARD_BOX
+        cur_now = time.monotonic() if now is None else now
+        offset_x = int(round(self._card_swipe.tick(cur_now)))
+        total = int(card.get("total") or 0)
 
-        kind = str(card.get("kind") or "chinglish")
-        if kind in ("vocab", "stuck"):
-            badge_txt = "最近聊天生词" if kind == "vocab" else "上次卡壳表达"
-            badge_col = c["flame"] if kind == "vocab" else c["charcoal"]
-            _draw_box(canvas, (center_x - 84, cy + 16, 168, 28), c["flame_soft"] if kind == "vocab" else c["surface"], border=badge_col, border_w=1)
-            _draw_centered_text(canvas, self.image, center_x, cy + 20, badge_txt, badge_col, 0.54)
+        if total > 1:
+            left_x = cx + offset_x - CARD_STRIDE
+            if left_x + cw > 0 and left_x < W:
+                self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(-1)), left_x, cy)
+            right_x = cx + offset_x + CARD_STRIDE
+            if right_x + cw > 0 and right_x < W:
+                self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(1)), right_x, cy)
 
-            term_text = str(card.get("term") or card.get("native") or "")
-            t_scale = 1.18
-            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
-                t_scale = 0.98
-            if _text_size(self.image, term_text, t_scale)[0] > cw - 52:
-                t_scale = 0.84
-            t_lines = _wrap_text(self.image, term_text, cw - 52, t_scale, max_lines=2)
-            ty = cy + 68 if len(t_lines) == 1 else cy + 54
-            for line in t_lines:
-                _draw_centered_text(canvas, self.image, center_x, ty, line, c["ink"], t_scale)
-                ty += int(30 * t_scale) + 8
-
-            zh_text = str(card.get("meaning_zh") or card.get("tip") or "")
-            zh_lines = _wrap_text(self.image, zh_text, cw - 56, 0.78, max_lines=2)
-            zy = cy + 132 if len(t_lines) == 1 else cy + 138
-            for line in zh_lines:
-                _draw_centered_text(canvas, self.image, center_x, zy, line, c["flame"], 0.78)
-                zy += 28
-
-            div_y = cy + 196
-            canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
-
-            _draw_centered_text(canvas, self.image, center_x, div_y + 12, "上次聊天情境", c["muted"], 0.50)
-            ctx_text = str(card.get("context") or card.get("chinglish") or "")
-            ctx_quoted = f"“{ctx_text}”" if ctx_text and not ctx_text.startswith(("“", '"')) else ctx_text
-            ctx_lines = _wrap_text(self.image, ctx_quoted, cw - 56, 0.62, max_lines=2)
-            qy = div_y + 38
-            for line in ctx_lines:
-                _draw_centered_text(canvas, self.image, center_x, qy, line, c["ink"], 0.62)
-                qy += 23
-        else:
-            _draw_centered_text(canvas, self.image, center_x, cy + 18, "少说中式表达 (Chinglish)", c["muted"], 0.56)
-            ch_lines = _wrap_text(self.image, card["chinglish"], cw - 52, 0.78, max_lines=2)
-            yy = cy + 52
-            for line in ch_lines:
-                _draw_centered_text(canvas, self.image, center_x, yy, line, c["muted"], 0.78)
-                yy += 28
-
-            div_y = cy + 122
-            canvas.draw_line(cx + 42, div_y, cx + cw - 42, div_y, c["border"], thickness=2)
-
-            _draw_centered_text(canvas, self.image, center_x, div_y + 14, "地道说法 (Native)", c["flame"], 0.58)
-            native_text = card["native"]
-            n_scale = 1.06
-            if _text_size(self.image, native_text, n_scale)[0] > cw - 48:
-                n_scale = 0.92
-            n_lines = _wrap_text(self.image, native_text, cw - 48, n_scale, max_lines=2)
-            ny = div_y + 52 if len(n_lines) == 1 else div_y + 42
-            for line in n_lines:
-                _draw_centered_text(canvas, self.image, center_x, ny, line, c["ink"], n_scale)
-                ny += int(30 * n_scale) + 8
-
-            tip_lines = _wrap_text(self.image, card["tip"], cw - 60, 0.64, max_lines=2)
-            ty = cy + ch - 52 - len(tip_lines) * 23
-            for line in tip_lines:
-                _draw_centered_text(canvas, self.image, center_x, ty, line, c["muted"], 0.64)
-                ty += 23
-
-        _draw_centered_text(canvas, self.image, center_x, cy + ch - 28, "点击卡片直接和 Moku 聊这个 ▸", c["flame"], 0.48)
+        cur_x = cx + offset_x
+        if cur_x + cw > 0 and cur_x < W:
+            self._blit_card_clipped(self._render_card_surface(card), cur_x, cy)
 
         chat_fill = c["flame_press"] if self._pressed_btn == "chat_card" else c["flame"]
         master_fill = c["sage_press"] if self._pressed_btn == "master" else c["sage"]
@@ -1198,6 +1424,13 @@ class MokuDeviceApp:
                 mode_cur = snap_cur["mode"]
                 ctrl_open = bool(snap_cur.get("controls_open", False))
                 on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
+                on_flashcard_view = (not ctrl_open) and (mode_cur == "flashcard")
+                if not on_flashcard_view and (
+                    self._card_swipe.dragging
+                    or self._card_swipe.offset_x != 0.0
+                    or self._card_swipe.vel_x != 0.0
+                ):
+                    self._card_swipe.reset()
                 if mode_cur == "session":
                     stage_rect = RECT_OMNI_STAGE if snap_cur.get("session_mode") == "omni" else RECT_SESSION_STAGE
                 else:
@@ -1222,6 +1455,15 @@ class MokuDeviceApp:
                             self._stage_touch = True
                             self._stage_moved = 0.0
                             self._stage_last = (x, y)
+                        elif on_flashcard_view and in_rect(x, y, RECT_CARD_BOX):
+                            self._pressed_btn = None
+                            self._stage_touch = False
+                            self._card_swipe.on_down(
+                                x,
+                                y,
+                                t0,
+                                can_swipe=(int(snap_cur.get("cards_total") or 0) > 1),
+                            )
                         else:
                             self._pressed_btn = None
                             self._stage_touch = False
@@ -1232,6 +1474,8 @@ class MokuDeviceApp:
                         self._stage_moved += (dx * dx + dy * dy) ** 0.5
                         if self._stage_moved > 14.0:
                             self.moku3d.on_drag(dx, dy, t0)
+                    elif self._card_swipe.dragging:
+                        self._card_swipe.on_move(x, y, t0)
                 elif self._was_pressed:
                     self._was_pressed = False
                     if self._stage_touch:
@@ -1240,6 +1484,14 @@ class MokuDeviceApp:
                             self.moku3d.on_poke(t0)
                         else:
                             self.moku3d.on_release(t0)
+                    elif self._card_swipe.dragging:
+                        step = self._card_swipe.on_up(t0)
+                        if step > 0:
+                            self.state.next_flashcard()
+                            self.moku3d.note_activity(t0)
+                        elif step < 0:
+                            self.state.prev_flashcard()
+                            self.moku3d.note_activity(t0)
                     else:
                         btn = self._pressed_btn
                         self._pressed_btn = None
@@ -1252,7 +1504,7 @@ class MokuDeviceApp:
                 if snap.get("controls_open"):
                     self._render_controls(snap)
                 elif snap["mode"] == "flashcard":
-                    self._render_flashcard(snap)
+                    self._render_flashcard(snap, t0)
                 elif snap["mode"] == "session":
                     self._render_session(snap, t0)
                 else:
@@ -1268,7 +1520,11 @@ class MokuDeviceApp:
                     fps_win_start = now
                     fps_win_frames = 0
 
-                sleep_s = target_dt - (now - t0)
+                if snap.get("mode") == "session":
+                    frame_dt = 0.075 if snap.get("session_mode") == "omni" else 0.055
+                else:
+                    frame_dt = target_dt
+                sleep_s = frame_dt - (now - t0)
                 if sleep_s > 0.002:
                     time.sleep(sleep_s)
             return 0

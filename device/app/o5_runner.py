@@ -46,6 +46,7 @@ MIN_O5_OUTPUT_VOLUME = 10
 MAX_O5_OUTPUT_VOLUME = 20
 DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
 DEFAULT_GATE_TAIL_MS = 350
+DEFAULT_ALSA_MAX_ANA_GAIN = 49
 DEFAULT_ALSA_MAX_GAIN = 15
 _HWREF_DB_RE = re.compile(r"mic=(-?\d+(?:\.\d+)?)\s+out=(-?\d+(?:\.\d+)?)\s+dbfs", re.IGNORECASE)
 _REF_ACTIVE_RE = re.compile(r"ref_active=(\d+)%", re.IGNORECASE)
@@ -61,6 +62,32 @@ def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
     cleaned = _PACE_BLOCK_RE.sub("", str(prompt or "")).strip()
     block = f"[SPEAKING_PACE]\n{SPEED_DIRECTIVES[key]}\n[/SPEAKING_PACE]"
     return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def map_ui_volume_to_alsa(
+    ui_volume: int,
+    max_dig_gain: int = DEFAULT_ALSA_MAX_GAIN,
+    max_ana_gain: int = DEFAULT_ALSA_MAX_ANA_GAIN,
+) -> dict[str, Any]:
+    """Map UI volume (0-100) into MaixCAM2 ALSA DAC mute + analog/digital gains.
+
+    Analog gain spans -18 dB .. 0 dB (0..49, 0.37 dB/step).
+    Digital gain spans 0 dB .. +7.5 dB (0..max_dig_gain, 0.50 dB/step).
+    """
+    v = max(0, min(100, int(ui_volume)))
+    if v == 0:
+        return {"mute": True, "ana_gain": 0, "dig_gain": 0}
+    max_dig = max(0, int(max_dig_gain))
+    max_ana = max(0, int(max_ana_gain))
+    frac = (v - 1) / 99.0
+    target_db = -18.0 + frac * (18.0 + max_dig * 0.5)
+    if target_db <= 0.0:
+        ana_gain = max(0, min(max_ana, int(round((target_db + 18.0) / 0.37))))
+        dig_gain = 0
+    else:
+        ana_gain = max_ana
+        dig_gain = max(0, min(max_dig, int(round(target_db / 0.5))))
+    return {"mute": False, "ana_gain": ana_gain, "dig_gain": dig_gain}
 
 
 def apply_card_practice_to_prompt(prompt: str, practice_card: dict[str, Any] | None = None) -> str:
@@ -102,9 +129,13 @@ def apply_camera_mode_to_prompt(prompt: str, camera_enabled: bool = False) -> st
     block = (
         "[CAMERA_SNAPSHOT_MODE]\n"
         "Show & Tell camera preview is LIVE on the user's screen, but continuous video is NOT streamed to save bandwidth.\n"
-        "When the user holds something up, asks 'what is this?' / 'look at this', or wants you to inspect an object, "
-        "call `look_at_camera(focus)` ONCE to grab a single compressed snapshot, then react vividly in 1-2 short English sentences. "
-        "Do NOT call `look_at_camera` on every turn when nothing new is shown.\n"
+        "Opening rule: DO NOT call `get_today_mission` and DO NOT start with a random text topic! "
+        "Greet warmly in 1 short sentence and invite the user to hold up something nearby to the camera (or tap the preview screen).\n"
+        "When the user holds something up, asks 'what is this?' / 'look at this', or taps the camera preview, "
+        "call `look_at_camera(focus)` ONCE to grab a single compressed snapshot, then react vividly in 1-2 short English sentences "
+        "and ask one fun follow-up question.\n"
+        "Do NOT call `look_at_camera` when nothing new is shown. If `look_at_camera` returns an error, playfully ask them to hold steady "
+        "or tap the preview screen again instead of jumping to an unrelated canned topic.\n"
         "[/CAMERA_SNAPSHOT_MODE]"
     )
     return f"{cleaned}\n\n{block}" if cleaned else block
@@ -281,6 +312,7 @@ class O5Runner:
         follow_system_volume: bool = True,
         system_configs_path: Path | None = None,
         enable_alsa_live: bool | None = None,
+        vision_service: Any | None = None,
     ) -> None:
         self.state = state
         self.default_config = Path(default_config or "/root/.config/moku_english/o5_moku_config.json")
@@ -292,9 +324,14 @@ class O5Runner:
         self.follow_system_volume = bool(follow_system_volume)
         self.system_configs_path = Path(system_configs_path or "/boot/configs")
         self.enable_alsa_live = (sys.platform == "linux") if enable_alsa_live is None else bool(enable_alsa_live)
+        self.vision_service = vision_service
 
-        self._alsa_base_gain = 15
+        self._alsa_base_gain = DEFAULT_ALSA_MAX_GAIN
+        self._alsa_orig_ana_gain = DEFAULT_ALSA_MAX_ANA_GAIN
+        self._alsa_orig_dig_gain = DEFAULT_ALSA_MAX_GAIN
+        self._alsa_max_dig_gain = DEFAULT_ALSA_MAX_GAIN
         self._alsa_modified = False
+        self._alsa_session_active = False
         self._session_start_volume = 76
 
         self._lock = threading.RLock()
@@ -437,6 +474,7 @@ class O5Runner:
         update_practice_card: bool = False,
         camera_enabled: bool = False,
         update_camera_mode: bool = False,
+        o5_output_override: int | None = None,
     ) -> int | None:
         if not cfg_path.is_file():
             return None
@@ -456,14 +494,17 @@ class O5Runner:
                 changed = True
 
             o5_vol: int | None = None
-            if explicit_volume is not None or self.follow_system_volume:
-                ui_vol = (
-                    max(0, min(100, int(explicit_volume)))
-                    if explicit_volume is not None
-                    else read_system_volume(self.system_configs_path, fallback=65)
-                )
-                vol_scale = read_system_volume_scale(self.system_configs_path)
-                o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
+            if o5_output_override is not None or explicit_volume is not None or self.follow_system_volume:
+                if o5_output_override is not None:
+                    o5_vol = max(0, min(100, int(o5_output_override)))
+                else:
+                    ui_vol = (
+                        max(0, min(100, int(explicit_volume)))
+                        if explicit_volume is not None
+                        else read_system_volume(self.system_configs_path, fallback=65)
+                    )
+                    vol_scale = read_system_volume_scale(self.system_configs_path)
+                    o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
                 audio_sec = data.setdefault("audio", {})
                 if audio_sec.get("outputVolume") != o5_vol:
                     audio_sec["outputVolume"] = o5_vol
@@ -503,28 +544,57 @@ class O5Runner:
         except Exception:
             return None
 
+    def _run_amixer(self, args: list[str], capture: bool = False) -> str:
+        cmd = ["amixer", *args]
+        if capture:
+            return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", errors="ignore")
+        subprocess.run(cmd, stderr=subprocess.DEVNULL, timeout=2)
+        return ""
+
     def _capture_alsa_baseline(self) -> None:
         self._alsa_modified = False
         self._session_start_volume = int(self.state.snapshot().get("volume", 76))
+        self._alsa_orig_ana_gain = DEFAULT_ALSA_MAX_ANA_GAIN
+        self._alsa_orig_dig_gain = DEFAULT_ALSA_MAX_GAIN
+        self._alsa_max_dig_gain = DEFAULT_ALSA_MAX_GAIN
         if not self.enable_alsa_live:
             return
         try:
-            out = subprocess.check_output(
-                ["amixer", "cget", "name=TX LEFT DIG GAIN"],
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-            ).decode("utf-8", errors="ignore")
-            match = _AMIXER_VAL_RE.search(out)
-            if match:
-                measured_gain = max(0, min(120, int(match.group(1))))
-                self._alsa_base_gain = min(DEFAULT_ALSA_MAX_GAIN, measured_gain)
-                if measured_gain > DEFAULT_ALSA_MAX_GAIN:
-                    for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
-                        subprocess.run(
-                            ["amixer", "-q", "cset", f"name={ctrl}", str(self._alsa_base_gain)],
-                            stderr=subprocess.DEVNULL,
-                            timeout=2,
-                        )
+            out_dig = self._run_amixer(["cget", "name=TX LEFT DIG GAIN"], capture=True)
+            match_dig = _AMIXER_VAL_RE.search(out_dig)
+            if match_dig:
+                measured_dig = max(0, min(120, int(match_dig.group(1))))
+                self._alsa_orig_dig_gain = measured_dig
+                self._alsa_max_dig_gain = min(DEFAULT_ALSA_MAX_GAIN, measured_dig) if measured_dig > 0 else DEFAULT_ALSA_MAX_GAIN
+                self._alsa_base_gain = self._alsa_max_dig_gain
+        except Exception:
+            pass
+        try:
+            out_ana = self._run_amixer(["cget", "name=TX LEFT ANA GAIN"], capture=True)
+            match_ana = _AMIXER_VAL_RE.search(out_ana)
+            if match_ana:
+                self._alsa_orig_ana_gain = max(0, min(DEFAULT_ALSA_MAX_ANA_GAIN, int(match_ana.group(1))))
+        except Exception:
+            pass
+
+    def _apply_alsa_volume(self, volume: int) -> None:
+        if not self.enable_alsa_live:
+            return
+        cfg = map_ui_volume_to_alsa(volume, max_dig_gain=self._alsa_max_dig_gain)
+        try:
+            if cfg["mute"]:
+                self._run_amixer(["-q", "cset", "name=DAC MUTE", "on"])
+                for ctrl in ("TX LEFT ANA GAIN", "TX RIGHT ANA GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", "0"])
+                for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", "0"])
+            else:
+                for ctrl in ("TX LEFT ANA GAIN", "TX RIGHT ANA GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["ana_gain"])])
+                for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["dig_gain"])])
+                self._run_amixer(["-q", "cset", "name=DAC MUTE", "off"])
+            self._alsa_modified = True
         except Exception:
             pass
 
@@ -533,42 +603,26 @@ class O5Runner:
             return
         self._alsa_modified = False
         try:
-            subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
+            self._run_amixer(["-q", "cset", "name=DAC MUTE", "off"])
+            for ctrl in ("TX LEFT ANA GAIN", "TX RIGHT ANA GAIN"):
+                self._run_amixer(["-q", "cset", f"name={ctrl}", str(self._alsa_orig_ana_gain)])
+            restore_dig = min(DEFAULT_ALSA_MAX_GAIN, self._alsa_orig_dig_gain)
             for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
-                subprocess.run(
-                    ["amixer", "-q", "cset", f"name={ctrl}", str(self._alsa_base_gain)],
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
+                self._run_amixer(["-q", "cset", f"name={ctrl}", str(restore_dig)])
         except Exception:
             pass
 
     def apply_live_volume(self, volume: int) -> None:
         vol = max(0, min(100, int(volume)))
         write_system_volume(vol, self.system_configs_path)
-        self._sync_config_volume(self.default_config, explicit_volume=vol)
-        if self.is_running() and self.enable_alsa_live:
-            try:
-                if vol <= 0:
-                    subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "on"], stderr=subprocess.DEVNULL, timeout=2)
-                else:
-                    target_gain = max(
-                        0,
-                        min(
-                            self._alsa_base_gain,
-                            self._alsa_base_gain + round((vol - self._session_start_volume) * 0.15),
-                        ),
-                    )
-                    subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
-                    for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
-                        subprocess.run(
-                            ["amixer", "-q", "cset", f"name={ctrl}", str(target_gain)],
-                            stderr=subprocess.DEVNULL,
-                            timeout=2,
-                        )
-                self._alsa_modified = True
-            except Exception:
-                pass
+        carrier_override = MAX_O5_OUTPUT_VOLUME if (self.enable_alsa_live and self._alsa_session_active) else None
+        self._sync_config_volume(
+            self.default_config,
+            explicit_volume=vol,
+            o5_output_override=carrier_override,
+        )
+        if self.is_running() and self.enable_alsa_live and self._alsa_session_active:
+            self._apply_alsa_volume(vol)
 
     def apply_speed(self, speed: str) -> None:
         if not self.default_config.is_file():
@@ -709,12 +763,16 @@ class O5Runner:
                         self._turn_interrupted = False
                 if "播放通道就绪" in ln:
                     self.state.set_voice_level(0.65)
+                    if self._alsa_session_active:
+                        self._apply_alsa_volume(int(self.state.snapshot().get("volume", 76)))
 
             text = self._read_combined_tail(log_path, stderr_path, max_bytes=16384)
             if not marked_active:
                 if any(marker in text for marker in READY_MARKERS):
                     self.state.mark_session_active()
                     marked_active = True
+                    if self._alsa_session_active:
+                        self._apply_alsa_volume(int(self.state.snapshot().get("volume", 76)))
                 elif not switched_happy and (now_mono - started_at) >= self.almost_ready_s:
                     snap = self.state.snapshot()
                     if snap["mode"] == "session" and snap["session_phase"] == "connecting":
@@ -754,32 +812,61 @@ class O5Runner:
         _cleanup_camera_files()
 
         camera_enabled = clean_mode == "omni"
+        self._alsa_session_active = config_path is None and self.enable_alsa_live
         enriched_card = self.state.set_practice_card(practice_card)
         if config_path is None and cfg.is_file():
             cur_speed = str(self.state.snapshot().get("speed") or "normal")
             if self.follow_system_volume:
                 live_vol = read_system_volume(self.system_configs_path, fallback=int(self.state.snapshot().get("volume", 65)))
                 self.state.set_volume(live_vol)
-                self._sync_config_volume(
-                    cfg,
-                    explicit_volume=live_vol,
-                    speed=cur_speed,
-                    practice_card=enriched_card,
-                    update_practice_card=True,
-                    camera_enabled=camera_enabled,
-                    update_camera_mode=True,
-                )
-                self._capture_alsa_baseline()
+                if self._alsa_session_active:
+                    self._sync_config_volume(
+                        cfg,
+                        explicit_volume=live_vol,
+                        speed=cur_speed,
+                        practice_card=enriched_card,
+                        update_practice_card=True,
+                        camera_enabled=camera_enabled,
+                        update_camera_mode=True,
+                        o5_output_override=MAX_O5_OUTPUT_VOLUME,
+                    )
+                    self._capture_alsa_baseline()
+                    self._apply_alsa_volume(live_vol)
+                else:
+                    self._sync_config_volume(
+                        cfg,
+                        explicit_volume=live_vol,
+                        speed=cur_speed,
+                        practice_card=enriched_card,
+                        update_practice_card=True,
+                        camera_enabled=camera_enabled,
+                        update_camera_mode=True,
+                    )
             else:
-                self._sync_config_volume(
-                    cfg,
-                    explicit_volume=None,
-                    speed=cur_speed,
-                    practice_card=enriched_card,
-                    update_practice_card=True,
-                    camera_enabled=camera_enabled,
-                    update_camera_mode=True,
-                )
+                if self._alsa_session_active:
+                    live_vol = int(self.state.snapshot().get("volume", 76))
+                    self._sync_config_volume(
+                        cfg,
+                        explicit_volume=None,
+                        speed=cur_speed,
+                        practice_card=enriched_card,
+                        update_practice_card=True,
+                        camera_enabled=camera_enabled,
+                        update_camera_mode=True,
+                        o5_output_override=MAX_O5_OUTPUT_VOLUME,
+                    )
+                    self._capture_alsa_baseline()
+                    self._apply_alsa_volume(live_vol)
+                else:
+                    self._sync_config_volume(
+                        cfg,
+                        explicit_volume=None,
+                        speed=cur_speed,
+                        practice_card=enriched_card,
+                        update_practice_card=True,
+                        camera_enabled=camera_enabled,
+                        update_camera_mode=True,
+                    )
 
         # Always run o5-harness-rs in audio mode so no continuous video stream is pushed to AI.
         if self._command_override is not None:
@@ -808,6 +895,8 @@ class O5Runner:
         cam_preview_started = False
         if camera_enabled:
             cam_preview_started = self._start_camera_preview(log.parent)
+            if self.vision_service is not None and hasattr(self.vision_service, "prewarm"):
+                self.vision_service.prewarm()
 
         env = os.environ.copy()
         env.setdefault("HOME", "/root")
@@ -901,7 +990,10 @@ class O5Runner:
             watcher.join(timeout=1.5)
         self._close_stderr()
         self._stop_camera_preview()
+        if self.vision_service is not None and hasattr(self.vision_service, "cleanup_files"):
+            self.vision_service.cleanup_files()
         self._restore_alsa_baseline()
+        self._alsa_session_active = False
         self.state.set_speaking(False)
         self.state.set_voice_level(0.0)
         if was_running or self.state.snapshot().get("mode") == "session":

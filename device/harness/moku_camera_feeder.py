@@ -29,7 +29,7 @@ from maix._maix.camera import AeMode  # noqa: E402
 PREVIEW_W = 200
 PREVIEW_H = 150
 PREVIEW_INTERVAL_S = 0.125
-SNAP_INTERVAL_S = 0.5
+SNAP_INTERVAL_S = 0.6
 PREVIEW_PATH = Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb"))
 PREVIEW_TMP = PREVIEW_PATH.with_name(PREVIEW_PATH.name + ".tmp")
 CAM_LATEST_JPG_PATH = Path(os.environ.get("MOKU_CAM_LATEST_JPG_PATH", "/tmp/moku_cam_latest.jpg"))
@@ -107,11 +107,50 @@ def main() -> int:
     t0 = time.monotonic()
     last_preview_at = 0.0
     last_snap_at = 0.0
+    next_tick = time.monotonic()
     try:
         while not stop_flag:
+            if preview_only:
+                img = cam.read(block=False)
+                # Drain up to 2 queued frames so preview stays fresh without spinning CPU at 40+ fps
+                for _ in range(2):
+                    newer = cam.read(block=False)
+                    if newer is None:
+                        break
+                    img = newer
+                if img is None:
+                    time.sleep(0.025)
+                    continue
+                n += 1
+                now = time.monotonic()
+                if now - last_preview_at >= PREVIEW_INTERVAL_S:
+                    last_preview_at = now
+                    try:
+                        thumb = img.resize(PREVIEW_W, PREVIEW_H, image.Fit.FIT_COVER)
+                        raw_thumb = thumb.to_bytes()
+                        if len(raw_thumb) == PREVIEW_W * PREVIEW_H * 3:
+                            PREVIEW_TMP.write_bytes(raw_thumb)
+                            os.replace(PREVIEW_TMP, PREVIEW_PATH)
+                    except Exception:
+                        pass
+                if now - last_snap_at >= SNAP_INTERVAL_S:
+                    last_snap_at = now
+                    try:
+                        snap_img = img.resize(snap_w, snap_h, image.Fit.FIT_COVER)
+                        raw_jpg = snap_img.to_jpeg(quality=snap_quality).to_bytes()
+                        if len(raw_jpg) >= 4 and raw_jpg.startswith(b"\xff\xd8") and raw_jpg.endswith(b"\xff\xd9"):
+                            SNAP_TMP.write_bytes(raw_jpg)
+                            os.replace(SNAP_TMP, CAM_LATEST_JPG_PATH)
+                    except Exception:
+                        pass
+                next_tick = max(now, next_tick + PREVIEW_INTERVAL_S)
+                sleep_s = max(0.01, min(PREVIEW_INTERVAL_S, next_tick - time.monotonic()))
+                time.sleep(sleep_s)
+                continue
+
             img = cam.read(block=False)
             if img is None:
-                time.sleep(0.01 if preview_only else 0.005)
+                time.sleep(0.005)
                 continue
             if out is not None:
                 data = img.to_bytes()
@@ -141,8 +180,6 @@ def main() -> int:
                         os.replace(SNAP_TMP, CAM_LATEST_JPG_PATH)
                 except Exception:
                     pass
-            if preview_only:
-                time.sleep(0.02)
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:

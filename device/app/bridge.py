@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from state import ALL_MOODS, MokuState, VALID_MODES, VALID_MOODS
+from state import ALL_MOODS, MokuState, SPEED_LIVE_INSTRUCTIONS, VALID_MODES, VALID_MOODS
 
 MAX_BODY_BYTES = 16 * 1024
 MAX_TOOL_RESPONSE_BYTES = 1200
@@ -65,11 +65,21 @@ def _encode_json(payload: dict[str, Any], max_bytes: int | None = None) -> bytes
                 raw = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
                 if len(raw) <= max_bytes:
                     return raw
-    fallback = {"ok": bool(payload.get("ok", True)), "truncated": True}
+    fallback: dict[str, Any] = {"ok": bool(payload.get("ok", True)), "truncated": True}
+    for keep_key in ("pace_update", "instruction"):
+        if keep_key in payload:
+            fallback[keep_key] = payload[keep_key]
     return json.dumps(fallback, ensure_ascii=False).encode("utf-8")
 
 
 def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_service: Any | None = None):
+    def _maybe_attach_pace_update(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("ok"):
+            pace_msg = state.consume_pending_speed_sync()
+            if pace_msg:
+                return {**payload, "pace_update": pace_msg}
+        return payload
+
     class MokuBridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -227,11 +237,11 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                         is_tool=True,
                     )
                     return
-                self._send_json(200, res, is_tool=True)
+                self._send_json(200, _maybe_attach_pace_update(res), is_tool=True)
                 return
 
             if path == "/tools/get_today_mission":
-                self._send_json(200, state.get_today_mission(), is_tool=True)
+                self._send_json(200, _maybe_attach_pace_update(state.get_today_mission()), is_tool=True)
                 return
 
             if path == "/tools/look_at_camera":
@@ -251,7 +261,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                         bytes_len=int(res.get("bytes") or 0),
                         model=str(res.get("model") or ""),
                     )
-                self._send_json(200 if res.get("ok") else 400, res, is_tool=True)
+                self._send_json(200 if res.get("ok") else 400, _maybe_attach_pace_update(res), is_tool=True)
                 return
 
             if path == "/tools/log_english_tip":
@@ -270,7 +280,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
                     return
-                self._send_json(200, res, is_tool=True)
+                self._send_json(200, _maybe_attach_pace_update(res), is_tool=True)
                 return
 
             if path == "/tools/save_vocab_card":
@@ -290,7 +300,7 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
                     return
-                self._send_json(200, res, is_tool=True)
+                self._send_json(200, _maybe_attach_pace_update(res), is_tool=True)
                 return
 
             if path == "/tools/get_recent_chats":
@@ -304,7 +314,82 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                 except (TypeError, ValueError):
                     limit = 5
                 state.trigger_working(2.0)
-                self._send_json(200, state.query_recent_chat_logs(days=days, limit=limit, query=query), is_tool=True)
+                self._send_json(
+                    200,
+                    _maybe_attach_pace_update(state.query_recent_chat_logs(days=days, limit=limit, query=query)),
+                    is_tool=True,
+                )
+                return
+
+            if path == "/tools/set_voice_settings":
+                vol_action = args.get("volume_action")
+                vol_val = args.get("volume")
+                speed_val = args.get("speed")
+                has_vol = vol_action is not None or vol_val is not None
+                has_speed = speed_val is not None
+                if not has_vol and not has_speed:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "At least one of volume_action, volume, or speed is required"},
+                        is_tool=True,
+                    )
+                    return
+
+                instructions: list[str] = []
+                if has_vol:
+                    try:
+                        vol_res = state.adjust_volume_voice(
+                            action=str(vol_action) if vol_action is not None else None,
+                            volume=vol_val,
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
+                        return
+                    if o5_runner is not None and hasattr(o5_runner, "apply_live_volume"):
+                        o5_runner.apply_live_volume(vol_res["volume"])
+                    if vol_res["muted"]:
+                        instructions.append("Speaker volume is now MUTED (0%) live.")
+                    else:
+                        instructions.append(f"Speaker volume is now {vol_res['volume']}% live.")
+
+                if has_speed:
+                    raw_spd = str(speed_val or "").strip().lower()
+                    spd_aliases = {
+                        "slow": "slow",
+                        "slower": "slow",
+                        "normal": "normal",
+                        "medium": "normal",
+                        "fast": "fast",
+                        "faster": "fast",
+                    }
+                    if raw_spd not in spd_aliases:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Unsupported speed: {speed_val!r}", "valid_speeds": ["slow", "normal", "fast"]},
+                            is_tool=True,
+                        )
+                        return
+                    norm_spd = spd_aliases[raw_spd]
+                    spd_res = state.set_speed(norm_spd, source="voice")
+                    if o5_runner is not None and hasattr(o5_runner, "apply_speed"):
+                        o5_runner.apply_speed(norm_spd)
+                    instructions.append(SPEED_LIVE_INSTRUCTIONS[spd_res["speed"]])
+
+                snap_after = state.snapshot()
+                cur_vol = int(snap_after["volume"])
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "applied_live": True,
+                        "volume": cur_vol,
+                        "muted": cur_vol == 0,
+                        "speed": snap_after["speed"],
+                        "speed_label": snap_after["speed_label"],
+                        "instruction": " ".join(instructions),
+                    },
+                    is_tool=True,
+                )
                 return
 
             if path == "/tools/finish_session":
@@ -334,6 +419,9 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                     self._send_json(200, state.set_mode("desk"))
                 elif action == "next_card":
                     card = state.next_flashcard()
+                    self._send_json(200, {"ok": True, "card": card})
+                elif action == "prev_card":
+                    card = state.prev_flashcard()
                     self._send_json(200, {"ok": True, "card": card})
                 elif action == "master_card":
                     self._send_json(200, state.master_current_flashcard())

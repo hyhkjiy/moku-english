@@ -54,6 +54,11 @@ SPEED_DESCS = {
     "normal": "自然轻松的日常口语节奏",
     "fast": "偏快母语者节奏，适合进阶挑战",
 }
+SPEED_LIVE_INSTRUCTIONS = {
+    "slow": "Speaking pace is now SLOW (0.8x). From this reply onward, speak noticeably slower, very clearly, with brief pauses between phrases and simple everyday words.",
+    "normal": "Speaking pace is now NORMAL (1.0x). From this reply onward, speak at a natural, relaxed everyday conversational pace.",
+    "fast": "Speaking pace is now FAST (1.2x). From this reply onward, speak briskly and naturally like a native friend in casual conversation.",
+}
 
 DEFAULT_MOOD_PHRASES = {
     "angry": "No Chinese! Try EN",
@@ -217,6 +222,7 @@ class MokuState:
         self._speed = "normal"
         self._controls_open = False
         self._speed_dirty_in_session = False
+        self._pending_speed_sync: str | None = None
         self._voice_level = 0.0
         self._renderer = "frames"
         self._poke_seq = 0
@@ -657,6 +663,7 @@ class MokuState:
             self._session_phase = "connecting"
             self._session_started_at = time.monotonic()
             self._speed_dirty_in_session = False
+            self._pending_speed_sync = None
             self._spoken_text = ""
             self._spoken_updated_at = 0.0
             self._cam_snap_source = ""
@@ -691,6 +698,7 @@ class MokuState:
             self._session_phase = ""
             self._session_started_at = 0.0
             self._speed_dirty_in_session = False
+            self._pending_speed_sync = None
             self._spoken_text = ""
             self._spoken_updated_at = 0.0
             self._cam_snap_source = ""
@@ -792,22 +800,96 @@ class MokuState:
             target = self._last_nonzero_volume if self._last_nonzero_volume > 0 else 60
             return self.set_volume(target)
 
-    def set_speed(self, speed: str) -> dict[str, Any]:
+    def adjust_volume_voice(
+        self,
+        action: str | None = None,
+        volume: int | None = None,
+        step: int = 20,
+    ) -> dict[str, Any]:
+        aliases = {
+            "up": "up",
+            "louder": "up",
+            "increase": "up",
+            "down": "down",
+            "quieter": "down",
+            "lower": "down",
+            "decrease": "down",
+            "mute": "mute",
+            "silent": "mute",
+            "unmute": "unmute",
+            "set": "set",
+        }
+        if action is None or not str(action).strip():
+            if volume is None:
+                raise ValueError("volume_action or volume is required")
+            norm_action = "set"
+        else:
+            raw_act = str(action).strip().lower()
+            if raw_act not in aliases:
+                raise ValueError(f"Unsupported volume_action: {action!r}")
+            norm_action = aliases[raw_act]
+
+        with self._lock:
+            if norm_action == "up":
+                res = self.step_volume(step)
+            elif norm_action == "down":
+                if self._volume <= 0:
+                    res = {"ok": True, "volume": 0}
+                else:
+                    res = self.set_volume(max(10, self._volume - int(step)))
+            elif norm_action == "mute":
+                res = self.set_volume(0)
+            elif norm_action == "unmute":
+                if self._volume == 0:
+                    res = self.toggle_mute()
+                else:
+                    res = {"ok": True, "volume": self._volume}
+            else:
+                if volume is None or isinstance(volume, bool):
+                    raise ValueError("volume must be an integer 0-100")
+                try:
+                    vol_int = int(volume)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("volume must be an integer 0-100") from exc
+                res = self.set_volume(vol_int)
+            return {
+                "ok": True,
+                "action": norm_action,
+                "volume": int(res["volume"]),
+                "muted": int(res["volume"]) == 0,
+            }
+
+    def set_speed(self, speed: str, source: str = "ui") -> dict[str, Any]:
         key = str(speed or "").strip().lower()
         if key not in VALID_SPEEDS:
             raise ValueError(f"Unsupported speed: {speed!r}")
+        src = str(source or "ui").strip().lower()
         with self._lock:
             changed = key != self._speed
             self._speed = key
-            if changed and self._mode == "session":
+            if src == "voice":
+                self._speed_dirty_in_session = False
+                self._pending_speed_sync = None
+            elif changed and self._mode == "session":
                 self._speed_dirty_in_session = True
+                self._pending_speed_sync = self._speed
             self._save_persisted_locked()
             return {
                 "ok": True,
                 "speed": self._speed,
                 "speed_label": SPEED_LABELS[self._speed],
                 "speed_dirty_in_session": self._speed_dirty_in_session,
+                "pending_speed_sync": bool(self._pending_speed_sync),
             }
+
+    def consume_pending_speed_sync(self) -> str | None:
+        with self._lock:
+            if not self._pending_speed_sync or self._mode != "session":
+                return None
+            speed = self._pending_speed_sync
+            self._pending_speed_sync = None
+            self._speed_dirty_in_session = False
+            return SPEED_LIVE_INSTRUCTIONS.get(speed)
 
     def open_controls(self) -> dict[str, Any]:
         with self._lock:
@@ -825,25 +907,44 @@ class MokuState:
             nxt = VALID_MOODS[(idx + 1) % len(VALID_MOODS)]
         return self.set_mood(nxt)
 
+    def _card_at_locked(self, cards: list[dict[str, Any]], idx: int) -> dict[str, Any]:
+        if not cards:
+            return {"id": "", "chinglish": "", "native": "", "tip": "", "mastered": False, "index": 0, "total": 0}
+        wrapped = idx % len(cards)
+        card = dict(cards[wrapped])
+        card["index"] = wrapped + 1
+        card["total"] = len(cards)
+        card["mastered_count"] = sum(1 for c in cards if c["mastered"])
+        card["pending_count"] = sum(1 for c in cards if not c["mastered"])
+        return card
+
     def current_flashcard(self) -> dict[str, Any]:
         with self._lock:
             cards = self._build_cards_locked()
             if not cards:
-                return {"id": "", "chinglish": "", "native": "", "tip": "", "mastered": False, "index": 0, "total": 0}
-            idx = self._card_index % len(cards)
-            self._card_index = idx
-            card = dict(cards[idx])
-            card["index"] = idx + 1
-            card["total"] = len(cards)
-            card["mastered_count"] = sum(1 for c in cards if c["mastered"])
-            card["pending_count"] = sum(1 for c in cards if not c["mastered"])
-            return card
+                return self._card_at_locked(cards, 0)
+            self._card_index = self._card_index % len(cards)
+            return self._card_at_locked(cards, self._card_index)
+
+    def peek_flashcard(self, offset: int = 0) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            if not cards:
+                return self._card_at_locked(cards, 0)
+            return self._card_at_locked(cards, (self._card_index + int(offset)) % len(cards))
 
     def next_flashcard(self) -> dict[str, Any]:
         with self._lock:
             cards = self._build_cards_locked()
             if cards:
                 self._card_index = (self._card_index + 1) % len(cards)
+            return self.current_flashcard()
+
+    def prev_flashcard(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked()
+            if cards:
+                self._card_index = (self._card_index - 1) % len(cards)
             return self.current_flashcard()
 
     def master_current_flashcard(self) -> dict[str, Any]:
@@ -1334,6 +1435,7 @@ class MokuState:
                 "speed_label": SPEED_LABELS.get(self._speed, "正常"),
                 "controls_open": self._controls_open,
                 "speed_dirty_in_session": self._speed_dirty_in_session,
+                "pending_speed_sync": bool(self._pending_speed_sync),
                 "voice_level": round(self._voice_level, 2),
                 "renderer": self._renderer,
                 "poke_seq": self._poke_seq,

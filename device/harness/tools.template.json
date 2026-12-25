@@ -147,7 +147,34 @@
     },
     "foreground": true,
     "background": false,
-    "timeoutSeconds": 10
+    "timeoutSeconds": 15
+  },
+  {
+    "name": "set_voice_settings",
+    "description": "Adjust Moku's speaker volume and/or speaking speed live during the conversation. ONLY call this when the user requests the change IN ENGLISH (e.g. 'turn it up', 'turn it down', 'louder', 'quieter', 'set volume to 50', 'mute', 'unmute', 'speak slower', 'talk faster', 'normal speed'). If the user asks in Chinese, DO NOT call this tool—react angry and teach them the English phrase first.",
+    "url": "http://127.0.0.1:18790/tools/set_voice_settings",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "volume_action": {
+          "type": "string",
+          "enum": ["up", "down", "mute", "unmute", "set"],
+          "description": "Optional live volume action."
+        },
+        "volume": {
+          "type": "integer",
+          "description": "Optional target speaker volume percentage (0-100) when setting an exact volume."
+        },
+        "speed": {
+          "type": "string",
+          "enum": ["slow", "normal", "fast"],
+          "description": "Optional target speaking pace tier."
+        }
+      }
+    },
+    "foreground": true,
+    "background": false,
+    "timeoutSeconds": 3
   },
   {
     "name": "finish_session",

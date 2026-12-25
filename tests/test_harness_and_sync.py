@@ -27,11 +27,15 @@ from apply_config import (
     read_system_volume_scale as apply_read_sys_scale,
 )
 from o5_runner import (
+    DEFAULT_ALSA_MAX_ANA_GAIN,
+    DEFAULT_ALSA_MAX_GAIN,
+    MAX_O5_OUTPUT_VOLUME,
     O5Runner,
     apply_camera_mode_to_prompt,
     apply_card_practice_to_prompt,
     apply_speed_to_prompt as runner_cfg_speed,
     find_o5_harness_dir,
+    map_ui_volume_to_alsa,
     map_ui_volume_to_o5 as runner_map_ui_volume,
     read_system_volume as runner_read_sys_vol,
     read_system_volume_scale as runner_read_sys_scale,
@@ -91,12 +95,15 @@ class TestApplyConfig(unittest.TestCase):
         self.assertEqual(merged["video"]["width"], 320)
         self.assertEqual(merged["video"]["height"], 240)
         self.assertEqual(merged["video"]["jpegQuality"], 38)
-        self.assertEqual(len(merged["tools"]["custom"]["http"]), 7)
+        self.assertEqual(len(merged["tools"]["custom"]["http"]), 8)
         self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
         tool_names = [t["name"] for t in merged["tools"]["custom"]["http"]]
         self.assertIn("save_vocab_card", tool_names)
         self.assertIn("get_recent_chats", tool_names)
         self.assertIn("look_at_camera", tool_names)
+        self.assertIn("set_voice_settings", tool_names)
+        look_tool = next(t for t in merged["tools"]["custom"]["http"] if t["name"] == "look_at_camera")
+        self.assertEqual(look_tool["timeoutSeconds"], 15)
 
 
 class TestDeviceServerSync(unittest.TestCase):
@@ -450,6 +457,18 @@ class TestO5Runner(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            class StubVision:
+                def __init__(self) -> None:
+                    self.prewarms = 0
+                    self.cleanups = 0
+
+                def prewarm(self) -> None:
+                    self.prewarms += 1
+
+                def cleanup_files(self) -> None:
+                    self.cleanups += 1
+
+            vision_stub = StubVision()
             state = MokuState(data_dir=root / "state")
             runner = O5Runner(
                 state=state,
@@ -458,6 +477,7 @@ class TestO5Runner(unittest.TestCase):
                 command_override=[sys.executable, str(mock_o5)],
                 camera_preview_cmd_override=[sys.executable, str(mock_cam)],
                 follow_system_volume=False,
+                vision_service=vision_stub,
             )
             res = runner.start(mode="omni")
             self.assertTrue(res["ok"])
@@ -465,6 +485,7 @@ class TestO5Runner(unittest.TestCase):
             self.assertEqual(res["o5_mode"], "audio")
             self.assertTrue(res["cam_preview_running"])
             self.assertTrue(runner.status()["cam_preview_running"])
+            self.assertEqual(vision_stub.prewarms, 1)
 
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and not (o5_args_file.exists() and cam_args_file.exists()):
@@ -487,15 +508,131 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
             self.assertFalse(runner.is_running())
             self.assertFalse(runner.status()["cam_preview_running"])
+            self.assertGreaterEqual(vision_stub.cleanups, 1)
 
-            # Starting plain audio mode must strip [CAMERA_SNAPSHOT_MODE] and NOT launch camera preview
+            # Starting plain audio mode must strip [CAMERA_SNAPSHOT_MODE] and NOT launch camera preview or prewarm
+            prewarms_before_audio = vision_stub.prewarms
             res_audio = runner.start(mode="audio")
             self.assertTrue(res_audio["ok"])
             self.assertFalse(res_audio["cam_preview_running"])
             self.assertFalse(runner.status()["cam_preview_running"])
+            self.assertEqual(vision_stub.prewarms, prewarms_before_audio)
             synced_audio = json.loads(cfg.read_text(encoding="utf-8"))
             self.assertNotIn("[CAMERA_SNAPSHOT_MODE]", synced_audio["foreground"]["taskPrompt"])
             runner.stop()
+
+    def test_map_ui_volume_to_alsa_curve(self) -> None:
+        m0 = map_ui_volume_to_alsa(0)
+        self.assertTrue(m0["mute"])
+        self.assertEqual(m0["ana_gain"], 0)
+        self.assertEqual(m0["dig_gain"], 0)
+
+        prev_score = -1
+        for v in (10, 20, 40, 60, 80, 100):
+            cur = map_ui_volume_to_alsa(v)
+            self.assertFalse(cur["mute"])
+            self.assertGreaterEqual(cur["ana_gain"], 0)
+            self.assertLessEqual(cur["ana_gain"], DEFAULT_ALSA_MAX_ANA_GAIN)
+            self.assertGreaterEqual(cur["dig_gain"], 0)
+            self.assertLessEqual(cur["dig_gain"], DEFAULT_ALSA_MAX_GAIN)
+            score = cur["ana_gain"] * 0.37 + cur["dig_gain"] * 0.50
+            self.assertGreater(score, prev_score)
+            prev_score = score
+
+        m100 = map_ui_volume_to_alsa(100)
+        self.assertEqual(m100["ana_gain"], DEFAULT_ALSA_MAX_ANA_GAIN)
+        self.assertEqual(m100["dig_gain"], DEFAULT_ALSA_MAX_GAIN)
+
+    def test_live_alsa_volume_up_down_mute_restore_and_override_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sys_cfg = root / "boot_configs"
+            sys_cfg.write_text("maix_audio_output_volume=0\nmaix_audio_output_volume_scale=0.3\n", encoding="utf-8")
+            default_cfg = root / "default.json"
+            default_cfg.write_text(json.dumps({"foreground": {"taskPrompt": "You are Moku."}, "audio": {"outputVolume": 0}}), encoding="utf-8")
+            override_cfg = root / "silent.json"
+            override_cfg.write_text(json.dumps({"audio": {"outputVolume": 0}}), encoding="utf-8")
+            mock_script = root / "mock_o5_alsa.py"
+            mock_script.write_text(
+                "import signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+
+            state = MokuState(data_dir=root / "state")
+            runner = O5Runner(
+                state=state,
+                default_config=default_cfg,
+                default_log=root / "o5.log",
+                command_override=[sys.executable, str(mock_script)],
+                follow_system_volume=True,
+                system_configs_path=sys_cfg,
+                enable_alsa_live=True,
+            )
+
+            mixer_state = {
+                "TX LEFT DIG GAIN": 15,
+                "TX RIGHT DIG GAIN": 15,
+                "TX LEFT ANA GAIN": 49,
+                "TX RIGHT ANA GAIN": 49,
+                "DAC MUTE": "off",
+            }
+            calls: list[list[str]] = []
+
+            def fake_amixer(args: list[str], capture: bool = False) -> str:
+                calls.append(list(args))
+                if capture and args[0] == "cget":
+                    ctrl = args[1].split("=", 1)[1]
+                    return f"  : values={mixer_state[ctrl]}\n"
+                if args[:2] == ["-q", "cset"]:
+                    ctrl = args[2].split("=", 1)[1]
+                    raw_val = args[3]
+                    mixer_state[ctrl] = raw_val if ctrl == "DAC MUTE" else int(raw_val)
+                return ""
+
+            runner._run_amixer = fake_amixer  # type: ignore[method-assign]
+
+            # 1) Explicit override config must NOT touch ALSA or overwrite outputVolume=0
+            res_ov = runner.start(mode="audio", config_path=override_cfg)
+            self.assertTrue(res_ov["ok"])
+            self.assertEqual(calls, [])
+            runner.stop()
+            self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
+
+            # 2) Starting muted (0%) keeps digital carrier outputVolume=20 and sets DAC MUTE=on
+            res = runner.start(mode="audio")
+            self.assertTrue(res["ok"])
+            self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], MAX_O5_OUTPUT_VOLUME)
+            self.assertEqual(mixer_state["DAC MUTE"], "on")
+            self.assertEqual(mixer_state["TX LEFT ANA GAIN"], 0)
+            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 0)
+
+            # 3) Raise live to 60% -> unmutes and raises ANA gain
+            runner.apply_live_volume(60)
+            self.assertEqual(mixer_state["DAC MUTE"], "off")
+            mid_ana = mixer_state["TX LEFT ANA GAIN"]
+            mid_dig = mixer_state["TX LEFT DIG GAIN"]
+            self.assertGreater(mid_ana, 0)
+            self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], MAX_O5_OUTPUT_VOLUME)
+
+            # 4) Raise further to 100% -> exceeds previous gain ceiling (bug fix: no lock to start gain)
+            runner.apply_live_volume(100)
+            self.assertGreaterEqual(mixer_state["TX LEFT ANA GAIN"], mid_ana)
+            self.assertGreaterEqual(mixer_state["TX LEFT DIG GAIN"], mid_dig)
+            self.assertEqual(mixer_state["TX LEFT ANA GAIN"], DEFAULT_ALSA_MAX_ANA_GAIN)
+            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], DEFAULT_ALSA_MAX_GAIN)
+
+            # 5) Lower live to 25% -> reduces ANA gain significantly
+            runner.apply_live_volume(25)
+            self.assertLess(mixer_state["TX LEFT ANA GAIN"], DEFAULT_ALSA_MAX_ANA_GAIN)
+            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 0)
+
+            # 6) Stop restores original baseline
+            runner.stop()
+            self.assertEqual(mixer_state["DAC MUTE"], "off")
+            self.assertEqual(mixer_state["TX LEFT ANA GAIN"], 49)
+            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 15)
 
 
 if __name__ == "__main__":

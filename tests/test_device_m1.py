@@ -84,8 +84,23 @@ class TestMokuState(unittest.TestCase):
 
     def test_flashcards_and_persistence(self) -> None:
         first = self.state.current_flashcard()
+        total = first["total"]
+        peek_prev = self.state.peek_flashcard(-1)
+        peek_next = self.state.peek_flashcard(1)
+        self.assertEqual(self.state.current_flashcard()["id"], first["id"])
+        self.assertEqual(peek_prev["index"], total)
+        self.assertEqual(peek_next["index"], 2)
+
+        prev = self.state.prev_flashcard()
+        self.assertEqual(prev["id"], peek_prev["id"])
+        self.assertEqual(prev["index"], total)
+
+        back_to_first = self.state.next_flashcard()
+        self.assertEqual(back_to_first["id"], first["id"])
+
         nxt = self.state.next_flashcard()
         self.assertNotEqual(first["id"], nxt["id"])
+        self.assertEqual(nxt["id"], peek_next["id"])
 
         res = self.state.master_current_flashcard()
         self.assertTrue(res["ok"])
@@ -228,6 +243,12 @@ class TestMokuBridgeServer(unittest.TestCase):
         code, body, _ = self._post("/control", {"action": "next_card"})
         self.assertEqual(code, 200)
         self.assertIn("card", body)
+        next_id = body["card"]["id"]
+
+        code, body, _ = self._post("/control", {"action": "prev_card"})
+        self.assertEqual(code, 200)
+        self.assertIn("card", body)
+        self.assertNotEqual(body["card"]["id"], next_id)
 
         code, body, _ = self._post("/control", {"action": "master_card"})
         self.assertEqual(code, 200)
@@ -436,16 +457,25 @@ class TestVisionSnapshotBridge(unittest.TestCase):
                 self.assertIn("the mug", seen_calls[-1][1])
 
                 # Pin snapshot manually via /control snap_camera, then overwrite live file
+                calls_before_pin = len(seen_calls)
                 code, p_res, _ = post("/control", {"action": "snap_camera"})
                 self.assertEqual(code, 200)
                 self.assertTrue(p_res["ok"])
+                self.assertTrue(p_res["prefetching"])
                 self.assertTrue(pinned_jpg.is_file())
                 latest_jpg.write_bytes(b"\xff\xd8\xff\xe0NEWERLIVE\xff\xd9")
 
-                # look_at_camera consumes pinned frame first
+                # Wait briefly so background prefetch finishes (optional; look_at_camera also waits)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(seen_calls) == calls_before_pin:
+                    time.sleep(0.02)
+
+                # look_at_camera consumes pinned frame's cached prefetch with ZERO duplicate vision API call
                 code, body2, n2 = post("/tools/look_at_camera", {})
                 self.assertEqual(code, 200)
                 self.assertEqual(body2["source"], "pinned")
+                self.assertTrue(body2["cached"])
+                self.assertEqual(len(seen_calls), calls_before_pin + 1)
                 self.assertEqual(seen_calls[-1][0], live_bytes)
                 self.assertFalse(pinned_jpg.exists())
                 self.assertLessEqual(n2, MAX_TOOL_RESPONSE_BYTES)
@@ -458,6 +488,247 @@ class TestVisionSnapshotBridge(unittest.TestCase):
                 self.assertGreaterEqual(health["cam_snap_seq"], 3)
             finally:
                 server.stop()
+
+
+class TestVoiceSettingsAndPacePiggyback(unittest.TestCase):
+    def test_set_voice_settings_tool_and_stub_runner(self) -> None:
+        class StubRunner:
+            def __init__(self) -> None:
+                self.volumes: list[int] = []
+                self.speeds: list[str] = []
+
+            def is_running(self) -> bool:
+                return True
+
+            def apply_live_volume(self, volume: int) -> None:
+                self.volumes.append(int(volume))
+
+            def apply_speed(self, speed: str) -> None:
+                self.speeds.append(str(speed))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = MokuState(data_dir=Path(tmp))
+            state.set_volume(50)
+            state.enter_session("audio")
+            runner = StubRunner()
+            server = MokuBridgeServer(state, host="127.0.0.1", port=0, o5_runner=runner, quiet=True)
+            server.start()
+            base = f"http://{server.address[0]}:{server.address[1]}"
+
+            def post(path: str, payload: dict) -> tuple[int, dict, int]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        raw = resp.read()
+                        return resp.status, json.loads(raw.decode("utf-8")), len(raw)
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    return err.code, json.loads(raw.decode("utf-8")), len(raw)
+
+            try:
+                # Missing args -> 400
+                code, bad, _ = post("/tools/set_voice_settings", {})
+                self.assertEqual(code, 400)
+                self.assertFalse(bad["ok"])
+
+                # Invalid volume_action -> 400
+                code, bad2, _ = post("/tools/set_voice_settings", {"volume_action": "explode"})
+                self.assertEqual(code, 400)
+                self.assertFalse(bad2["ok"])
+
+                # Invalid speed -> 400
+                code, bad3, _ = post("/tools/set_voice_settings", {"speed": "turbo"})
+                self.assertEqual(code, 400)
+                self.assertFalse(bad3["ok"])
+
+                # Volume up (+20): 50 -> 70
+                code, res, n = post("/tools/set_voice_settings", {"volume_action": "up"})
+                self.assertEqual(code, 200)
+                self.assertTrue(res["applied_live"])
+                self.assertEqual(res["volume"], 70)
+                self.assertFalse(res["muted"])
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+                # Set exact volume to 25 then turn down -> floor at 10 (does not mute)
+                code, res, _ = post("/tools/set_voice_settings", {"volume": 25})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["volume"], 25)
+                code, res, _ = post("/tools/set_voice_settings", {"volume_action": "down"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["volume"], 10)
+                self.assertFalse(res["muted"])
+
+                # Mute & unmute restores previous nonzero volume (10)
+                code, res, _ = post("/tools/set_voice_settings", {"volume_action": "mute"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["volume"], 0)
+                self.assertTrue(res["muted"])
+                code, res, _ = post("/tools/set_voice_settings", {"volume_action": "unmute"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["volume"], 10)
+                self.assertFalse(res["muted"])
+
+                # Combined exact volume + speed via voice clears dirty flag and does NOT queue piggyback
+                code, res, n = post("/tools/set_voice_settings", {"volume": 65, "speed": "slow"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["volume"], 65)
+                self.assertEqual(res["speed"], "slow")
+                self.assertIn("SLOW (0.8x)", res["instruction"])
+                self.assertFalse(state.snapshot()["speed_dirty_in_session"])
+                self.assertFalse(state.snapshot()["pending_speed_sync"])
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+                # Speed aliases: faster -> fast, medium -> normal
+                code, res, _ = post("/tools/set_voice_settings", {"speed": "faster"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["speed"], "fast")
+                self.assertIn("FAST (1.2x)", res["instruction"])
+
+                self.assertEqual(runner.volumes, [70, 25, 10, 0, 10, 65])
+                self.assertEqual(runner.speeds, ["slow", "fast"])
+
+                # UI speed change during session queues one-shot piggyback on next tool call
+                code, ui_spd, _ = post("/control", {"action": "set_speed", "speed": "normal"})
+                self.assertEqual(code, 200)
+                self.assertTrue(ui_spd["speed_dirty_in_session"])
+                self.assertTrue(ui_spd["pending_speed_sync"])
+
+                code, mood_res, n = post("/tools/set_moku_mood", {"mood": "happy", "phrase": "Got it!"})
+                self.assertEqual(code, 200)
+                self.assertIn("pace_update", mood_res)
+                self.assertIn("NORMAL (1.0x)", mood_res["pace_update"])
+                self.assertFalse(state.snapshot()["pending_speed_sync"])
+                self.assertFalse(state.snapshot()["speed_dirty_in_session"])
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+                # Following tool call carries no pace_update
+                code, mood_res2, _ = post("/tools/set_moku_mood", {"mood": "cheer", "phrase": "Nice!"})
+                self.assertEqual(code, 200)
+                self.assertNotIn("pace_update", mood_res2)
+            finally:
+                server.stop()
+
+
+class TestFlashcardSwipeAndHitbox(unittest.TestCase):
+    def test_flashcard_card_body_no_longer_starts_chat(self) -> None:
+        import main as dev_main
+
+        dummy = object()
+        hit = dev_main.MokuDeviceApp._hit_button
+
+        cx, cy, cw, ch = dev_main.RECT_CARD_BOX
+        for px, py in (
+            (cx + 10, cy + 10),
+            (cx + cw // 2, cy + ch // 2),
+            (cx + cw - 10, cy + ch - 10),
+        ):
+            self.assertIsNone(hit(dummy, px, py, "flashcard"))
+
+        def center(rect: tuple[int, int, int, int]) -> tuple[int, int]:
+            rx, ry, rw, rh = rect
+            return (rx + rw // 2, ry + rh // 2)
+
+        self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_CHAT_CARD), "flashcard"), "chat_card")
+        self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_MASTER), "flashcard"), "master")
+        self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_NEXT), "flashcard"), "next")
+        self.assertEqual(hit(dummy, *center(dev_main.RECT_BACK), "flashcard"), "back")
+
+    def test_card_swipe_controller_gestures_and_spring(self) -> None:
+        import main as dev_main
+
+        stride = dev_main.CARD_STRIDE
+        ctrl = dev_main.CardSwipeController(stride=stride)
+
+        # Tap without drag -> step 0
+        ctrl.on_down(300, 200, 0.0, can_swipe=True)
+        ctrl.on_move(302, 201, 0.04)
+        self.assertEqual(ctrl.on_up(0.08), 0)
+        self.assertEqual(ctrl.offset_x, 0.0)
+
+        # Slow drag left past threshold -> +1 with +stride continuity & settle to 0
+        ctrl.on_down(400, 200, 1.0, can_swipe=True)
+        for i in range(1, 6):
+            ctrl.on_move(400 - i * 30, 200, 1.0 + i * 0.08)
+        drag_offset = ctrl.offset_x
+        self.assertLess(drag_offset, -100.0)
+        step = ctrl.on_up(1.42)
+        self.assertEqual(step, 1)
+        self.assertAlmostEqual(ctrl.offset_x, drag_offset + stride, places=3)
+        for k in range(1, 45):
+            ctrl.tick(1.42 + k * 0.025)
+        self.assertEqual(ctrl.offset_x, 0.0)
+        self.assertEqual(ctrl.vel_x, 0.0)
+
+        # Slow drag right past threshold -> -1 with -stride continuity & settle to 0
+        ctrl.on_down(200, 200, 3.0, can_swipe=True)
+        for i in range(1, 6):
+            ctrl.on_move(200 + i * 30, 200, 3.0 + i * 0.08)
+        drag_offset = ctrl.offset_x
+        self.assertGreater(drag_offset, 100.0)
+        step = ctrl.on_up(3.42)
+        self.assertEqual(step, -1)
+        self.assertAlmostEqual(ctrl.offset_x, drag_offset - stride, places=3)
+        for k in range(1, 45):
+            ctrl.tick(3.42 + k * 0.025)
+        self.assertEqual(ctrl.offset_x, 0.0)
+
+        # Fast flick left (short distance < threshold, high velocity) -> +1
+        ctrl.on_down(360, 200, 5.0, can_swipe=True)
+        ctrl.on_move(340, 200, 5.02)
+        ctrl.on_move(310, 200, 5.04)
+        self.assertEqual(ctrl.on_up(5.05), 1)
+        ctrl.reset()
+
+        # Fast flick right -> -1
+        ctrl.on_down(240, 200, 6.0, can_swipe=True)
+        ctrl.on_move(260, 200, 6.02)
+        ctrl.on_move(290, 200, 6.04)
+        self.assertEqual(ctrl.on_up(6.05), -1)
+        ctrl.reset()
+
+        # Short slow drag -> 0 and snap back
+        ctrl.on_down(300, 200, 7.0, can_swipe=True)
+        ctrl.on_move(270, 200, 7.20)
+        ctrl.on_move(250, 200, 7.40)
+        self.assertEqual(ctrl.on_up(7.50), 0)
+        for k in range(1, 40):
+            ctrl.tick(7.50 + k * 0.025)
+        self.assertEqual(ctrl.offset_x, 0.0)
+
+        # Single-card rubber-band clamp <= 64px, step 0, snap back
+        ctrl.on_down(400, 200, 9.0, can_swipe=False)
+        ctrl.on_move(390, 200, 9.05)
+        ctrl.on_move(0, 200, 9.20)
+        self.assertLessEqual(abs(ctrl.offset_x), 64.0)
+        self.assertGreater(abs(ctrl.offset_x), 0.0)
+        self.assertEqual(ctrl.on_up(9.25), 0)
+        for k in range(1, 40):
+            ctrl.tick(9.25 + k * 0.025)
+        self.assertEqual(ctrl.offset_x, 0.0)
+
+        # Mid-flight grab preserves offset with zero jump
+        ctrl.animate_step(1, 10.0)
+        self.assertAlmostEqual(ctrl.offset_x, stride, places=3)
+        ctrl.tick(10.05)
+        mid_offset = ctrl.offset_x
+        self.assertGreater(mid_offset, 10.0)
+        ctrl.on_down(300, 200, 10.06, can_swipe=True)
+        ctrl.on_move(300, 200, 10.07)
+        self.assertAlmostEqual(ctrl.offset_x, mid_offset, places=3)
+        self.assertEqual(ctrl.on_up(10.08), -1)
+        ctrl.reset()
+
+        # animate_step(+1) settles smoothly to 0.0
+        ctrl.animate_step(1, 12.0)
+        self.assertAlmostEqual(ctrl.offset_x, stride, places=3)
+        for k in range(1, 50):
+            ctrl.tick(12.0 + k * 0.025)
+        self.assertEqual(ctrl.offset_x, 0.0)
 
 
 if __name__ == "__main__":
