@@ -95,10 +95,10 @@ class TestMoku3DEngine(unittest.TestCase):
         p = ctrl.build_params(snap, now=t0)
         self.assertEqual(p.state, ST_IDLE)
 
-        # Drag rotates yaw & injects jelly shear
+        # Drag right rotates yaw negatively (Moku's face follows finger right!) & injects jelly shear
         yaw0 = ctrl.yaw
         ctrl.on_drag(40.0, -10.0, now=t0 + 0.04)
-        self.assertGreater(ctrl.yaw, yaw0)
+        self.assertLess(ctrl.yaw, yaw0)
         p_drag = ctrl.build_params(snap, now=t0 + 0.08)
         self.assertNotEqual(p_drag.shear, 0.0)
         ctrl.on_release(now=t0 + 0.12)
@@ -126,6 +126,34 @@ class TestMoku3DEngine(unittest.TestCase):
         p_after = ctrl.build_params(sess_snap, now=t_asleep + 4.5, voice_level=0.8)
         self.assertEqual(p_after.state, ST_LISTENING)
         self.assertGreater(p_after.voice_level, 0.05)
+
+    def test_smooth_state_transition_and_dynamic_viewport(self) -> None:
+        self.renderer.reset()
+        # Warm up Idle state
+        for i in range(10):
+            p_idle = Moku3DParams(ST_IDLE, FX_NONE, i * 0.04, i * 0.04, 0.04, FRONT_YAW, FRONT_PITCH, 0.0, 0.0, 0.0)
+            self.renderer.render_bytes(p_idle, width=300, height=208)
+
+        # Switch to Angry and confirm gradual blend (frame 1 != frame 6 != frame 25)
+        f1 = self.renderer.render_bytes(
+            Moku3DParams(ST_ANGRY, FX_NONE, 0.44, 0.04, 0.04, FRONT_YAW, FRONT_PITCH, 0.0, 0.0, 0.0),
+            width=300, height=208,
+        )
+        for k in range(5):
+            t = 0.48 + k * 0.04
+            f6 = self.renderer.render_bytes(
+                Moku3DParams(ST_ANGRY, FX_NONE, t, t - 0.40, 0.04, FRONT_YAW, FRONT_PITCH, 0.0, 0.0, 0.0),
+                width=300, height=208,
+            )
+        for k in range(20):
+            t = 0.68 + k * 0.04
+            f25 = self.renderer.render_bytes(
+                Moku3DParams(ST_ANGRY, FX_NONE, t, t - 0.40, 0.04, FRONT_YAW, FRONT_PITCH, 0.0, 0.0, 0.0),
+                width=300, height=208,
+            )
+        self.assertEqual(len(f1), 300 * 208 * 3)
+        self.assertNotEqual(f1, f6)
+        self.assertNotEqual(f6, f25)
 
 
 if __name__ == "__main__":

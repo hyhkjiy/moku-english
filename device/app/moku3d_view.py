@@ -33,22 +33,21 @@ FX_BOW = 3
 FRONT_YAW = 0.21
 FRONT_PITCH = 0.28
 
-# Mood mapping: app mood -> (3d_state, mood_fx, is_one_shot)
-MOOD_TO_3D: dict[str, tuple[int, int, bool]] = {
-    "happy": (ST_IDLE, FX_NONE, False),
-    "ok": (ST_IDLE, FX_NONE, False),
-    "cheer": (ST_HAPPY, FX_CONFETTI, True),
-    "blush": (ST_HAPPY, FX_BLUSH, True),
-    "hug": (ST_HAPPY, FX_BLUSH, True),
-    "sorry": (ST_DIZZY, FX_NONE, True),
-    "cry": (ST_SLEEPY, FX_NONE, True),
-    "angry": (ST_ANGRY, FX_NONE, True),
-    "thanks": (ST_HAPPY, FX_BOW, True),
-    "sleepy": (ST_SLEEPY, FX_NONE, False),
-    "melt": (ST_SLEEPING, FX_NONE, False),
+# Mood mapping: app mood -> (3d_state, mood_fx, is_one_shot, duration_s)
+MOOD_TO_3D: dict[str, tuple[int, int, bool, float]] = {
+    "happy":  (ST_HAPPY,    FX_NONE,     True,  3.2),
+    "cheer":  (ST_HAPPY,    FX_CONFETTI, True,  3.6),
+    "angry":  (ST_ANGRY,    FX_NONE,     True,  4.5),
+    "blush":  (ST_HAPPY,    FX_BLUSH,    True,  3.2),
+    "hug":    (ST_WAKING,   FX_BLUSH,    True,  3.0),
+    "sorry":  (ST_DIZZY,    FX_NONE,     True,  3.0),
+    "cry":    (ST_SLEEPY,   FX_NONE,     True,  3.0),
+    "thanks": (ST_HAPPY,    FX_BOW,      True,  3.2),
+    "ok":     (ST_WAKING,   FX_NONE,     True,  2.0),
+    "sleepy": (ST_SLEEPY,   FX_NONE,     False, 0.0),
+    "melt":   (ST_SLEEPING, FX_NONE,     False, 0.0),
 }
 
-ONE_SHOT_DURATION_S = 2.6
 IDLE_TO_SLEEPY_S = 45.0
 SLEEPY_TO_SLEEPING_S = 2.2
 WAKING_DURATION_S = 1.25
@@ -95,7 +94,7 @@ def ensure_library(moku3d_dir: Path = MOKU3D_DIR) -> Path | None:
 
 
 class Moku3DRenderer:
-    """Thin zero-alloc ctypes binding around libmoku3d."""
+    """Thin zero-alloc ctypes binding around libmoku3d supporting dynamic sizes up to max_w x max_h."""
 
     def __init__(self, width: int = 300, height: int = 260, lib_path: Path | None = None) -> None:
         self.width = int(width)
@@ -120,13 +119,17 @@ class Moku3DRenderer:
     def reset(self) -> None:
         self._lib.moku3d_reset()
 
-    def render_raw(self, params: Moku3DParams) -> ctypes.Array:
-        self._lib.moku3d_render_rgb888(self._buf, self.width, self.height, ctypes.byref(params))
+    def render_raw(self, params: Moku3DParams, width: int | None = None, height: int | None = None) -> ctypes.Array:
+        rw = self.width if width is None else min(self.width, int(width))
+        rh = self.height if height is None else min(self.height, int(height))
+        self._lib.moku3d_render_rgb888(self._buf, rw, rh, ctypes.byref(params))
         return self._buf
 
-    def render_bytes(self, params: Moku3DParams) -> bytes:
-        self.render_raw(params)
-        return self._buf.raw
+    def render_bytes(self, params: Moku3DParams, width: int | None = None, height: int | None = None) -> bytes:
+        rw = self.width if width is None else min(self.width, int(width))
+        rh = self.height if height is None else min(self.height, int(height))
+        self.render_raw(params, rw, rh)
+        return self._buf.raw[: rw * rh * 3]
 
 
 class Moku3DController:
@@ -180,12 +183,12 @@ class Moku3DController:
         t = time.monotonic() if now is None else now
         self._dragging = True
         self._last_interact_at = t
-        # Horizontal drag rotates 360 deg + injects jelly sway
-        self.yaw += dx * 0.016
+        # Drag right turns Moku's face right (1:1 with finger); drag down tilts slightly
+        self.yaw -= dx * 0.016
         self.pitch = max(-0.22, min(0.95, self.pitch + dy * 0.011))
         self._target_yaw = self.yaw
         self._target_pitch = self.pitch
-        self._shear_vel += max(-18.0, min(18.0, -dx * 0.42))
+        self._shear_vel += max(-18.0, min(18.0, dx * 0.42))
 
     def on_release(self, now: float | None = None) -> None:
         t = time.monotonic() if now is None else now
@@ -216,16 +219,16 @@ class Moku3DController:
             self._poke_times.clear()
             self._override_state = ST_ANGRY
             self._override_fx = FX_NONE
-            self._override_until = t + 1.85
+            self._override_until = t + 2.4
             return "angry"
         if len(self._poke_times) % 2 == 0:
             self._override_state = ST_HAPPY
             self._override_fx = FX_BLUSH
-            self._override_until = t + 1.35
+            self._override_until = t + 1.5
             return "blush"
         self._override_state = ST_HAPPY
         self._override_fx = FX_NONE
-        self._override_until = t + 1.1
+        self._override_until = t + 1.2
         return "happy"
 
     def _choose_state(self, snap: dict[str, Any], now: float) -> tuple[int, int]:
@@ -243,11 +246,14 @@ class Moku3DController:
                 self._last_interact_at = now
                 if mood in ("cheer", "happy"):
                     self._pending_poke = min(self._pending_poke, -2.4)
-                st, fx, is_one_shot = MOOD_TO_3D.get(mood, (ST_IDLE, FX_NONE, False))
+                elif mood == "angry":
+                    self._pending_poke = min(self._pending_poke, -3.2)
+                    self._shear_vel += 10.0
+                st, fx, is_one_shot, dur_s = MOOD_TO_3D.get(mood, (ST_IDLE, FX_NONE, False, 0.0))
                 if is_one_shot:
                     self._override_state = st
                     self._override_fx = fx
-                    self._override_until = now + ONE_SHOT_DURATION_S
+                    self._override_until = now + dur_s
                 elif self._last_state in (ST_SLEEPY, ST_SLEEPING) and mood not in ("sleepy", "melt"):
                     self._override_state = ST_WAKING
                     self._override_fx = FX_NONE
@@ -281,7 +287,7 @@ class Moku3DController:
             return (ST_SLEEPY, FX_NONE)
 
         # Gentle desk ambient state
-        st, fx, is_one_shot = MOOD_TO_3D.get(mood, (ST_IDLE, FX_NONE, False))
+        st, fx, is_one_shot, _ = MOOD_TO_3D.get(mood, (ST_IDLE, FX_NONE, False, 0.0))
         if is_one_shot:
             return (ST_IDLE, FX_NONE)
         return (st, fx)
@@ -305,7 +311,7 @@ class Moku3DController:
             wander_yaw = 0.0
             wander_pitch = 0.0
             if st in (ST_IDLE, ST_LISTENING):
-                wander_yaw = 0.22 * math.sin(t * 0.65) + 0.08 * math.sin(t * 1.43)
+                wander_yaw = 0.20 * math.sin(t * 0.65) + 0.08 * math.sin(t * 1.43)
                 wander_pitch = 0.04 * math.sin(t * 0.92)
             elif st == ST_WORKING:
                 wander_yaw = 0.08 * math.sin(t * 1.1)
@@ -334,9 +340,19 @@ class Moku3DController:
             poke_impulse=poke,
         )
 
-    def render_maix_image(self, image_mod: Any, snap: dict[str, Any], now: float | None = None, voice_level: float = 0.0):
+    def render_maix_image(
+        self,
+        image_mod: Any,
+        snap: dict[str, Any],
+        now: float | None = None,
+        voice_level: float = 0.0,
+        width: int | None = None,
+        height: int | None = None,
+    ):
         if self.renderer is None:
             return None
+        rw = self.width if width is None else min(self.width, int(width))
+        rh = self.height if height is None else min(self.height, int(height))
         params = self.build_params(snap, now=now, voice_level=voice_level)
-        raw = self.renderer.render_raw(params)
-        return image_mod.from_bytes(self.width, self.height, image_mod.Format.FMT_RGB888, bytes(raw))
+        raw = self.renderer.render_bytes(params, width=rw, height=rh)
+        return image_mod.from_bytes(rw, rh, image_mod.Format.FMT_RGB888, raw)

@@ -19,8 +19,22 @@ for p in (APP_DIR, HARNESS_DIR, SERVER_DIR):
         sys.path.insert(0, str(p))
 
 from app import MokuServer
-from apply_config import apply_speed_to_prompt as apply_cfg_speed, build_config, read_system_volume as apply_read_sys_vol
-from o5_runner import O5Runner, apply_speed_to_prompt as runner_cfg_speed, find_o5_harness_dir, read_system_volume as runner_read_sys_vol, write_system_volume
+from apply_config import (
+    apply_speed_to_prompt as apply_cfg_speed,
+    build_config,
+    map_ui_volume_to_o5 as apply_map_ui_volume,
+    read_system_volume as apply_read_sys_vol,
+    read_system_volume_scale as apply_read_sys_scale,
+)
+from o5_runner import (
+    O5Runner,
+    apply_speed_to_prompt as runner_cfg_speed,
+    find_o5_harness_dir,
+    map_ui_volume_to_o5 as runner_map_ui_volume,
+    read_system_volume as runner_read_sys_vol,
+    read_system_volume_scale as runner_read_sys_scale,
+    write_system_volume,
+)
 from server_client import DeviceServerClient
 from state import MokuState
 
@@ -59,6 +73,10 @@ class TestApplyConfig(unittest.TestCase):
         self.assertEqual(merged["foreground"]["endpoint"], "wss://custom.example")
         self.assertTrue(merged["foreground"]["autoStartSession"])
         self.assertEqual(merged["audio"]["outputVolume"], 0)
+        self.assertTrue(merged["audio"]["echoCancel"])
+        self.assertTrue(merged["audio"]["residualEchoGuard"])
+        self.assertEqual(merged["audio"]["micDuckWhilePlaying"], 0.35)
+        self.assertFalse(merged["audio"]["micGateWhilePlaying"])
         self.assertFalse(merged["video"]["enabled"])
         self.assertEqual(len(merged["tools"]["custom"]["http"]), 4)
         self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
@@ -119,19 +137,35 @@ class TestO5Runner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg1 = root / "configs1"
-            cfg1.write_text("maix_audio_output_volume=76\nmaix_volume_speaker_volume=77\n", encoding="utf-8")
+            cfg1.write_text(
+                "maix_audio_output_volume=76\n"
+                "maix_volume_speaker_volume=77\n"
+                "maix_audio_output_volume_scale=0.3\n",
+                encoding="utf-8",
+            )
             self.assertEqual(apply_read_sys_vol(cfg1), 76)
             self.assertEqual(runner_read_sys_vol(cfg1), 76)
+            self.assertAlmostEqual(apply_read_sys_scale(cfg1), 0.3)
+            self.assertAlmostEqual(runner_read_sys_scale(cfg1), 0.3)
 
             cfg2 = root / "configs2"
             cfg2.write_text("maix_volume_speaker_volume=88\n", encoding="utf-8")
             self.assertEqual(apply_read_sys_vol(cfg2), 88)
 
             cfg3 = root / "configs3"
-            cfg3.write_text("maix_audio_output_volume=150\n", encoding="utf-8")
+            cfg3.write_text("maix_audio_output_volume=150\nmaix_audio_output_volume_scale=1.5\n", encoding="utf-8")
             self.assertEqual(apply_read_sys_vol(cfg3), 100)
+            self.assertAlmostEqual(apply_read_sys_scale(cfg3), 0.3)
 
             self.assertEqual(apply_read_sys_vol(root / "missing", fallback=65), 65)
+            self.assertAlmostEqual(apply_read_sys_scale(root / "missing"), 0.3)
+
+        for map_fn in (apply_map_ui_volume, runner_map_ui_volume):
+            self.assertEqual(map_fn(0, scale=0.3), 0)
+            self.assertEqual(map_fn(50, scale=0.3), 15)
+            self.assertEqual(map_fn(76, scale=0.3), 23)
+            self.assertEqual(map_fn(100, scale=0.3), 30)
+            self.assertEqual(map_fn(100, scale=0.8), 30)
 
     def test_write_system_volume_and_idempotent_speed_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,7 +194,11 @@ class TestO5Runner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sys_cfg = root / "boot_configs"
-            sys_cfg.write_text("maix_audio_output_volume=76\n", encoding="utf-8")
+            sys_cfg.write_text(
+                "maix_audio_output_volume=76\n"
+                "maix_audio_output_volume_scale=0.3\n",
+                encoding="utf-8",
+            )
 
             default_cfg = root / "default.json"
             default_cfg.write_text(json.dumps({"audio": {"outputVolume": 14}}), encoding="utf-8")
@@ -181,6 +219,7 @@ class TestO5Runner(unittest.TestCase):
                 system_configs_path=sys_cfg,
             )
             self.assertEqual(runner.status()["system_volume"], 76)
+            self.assertEqual(runner.status()["o5_output_volume"], 23)
 
             # Explicit override keeps outputVolume=0 untouched
             res1 = runner.start(mode="audio", config_path=override_cfg)
@@ -188,11 +227,16 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
             self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
 
-            # Default launch syncs outputVolume to system volume (76)
+            # Default launch maps UI volume (76 * 0.3 = 23) and enables echo guards
             res2 = runner.start(mode="audio")
             self.assertTrue(res2["ok"])
             runner.stop()
-            self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 76)
+            synced_audio = json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]
+            self.assertEqual(synced_audio["outputVolume"], 23)
+            self.assertTrue(synced_audio["echoCancel"])
+            self.assertTrue(synced_audio["residualEchoGuard"])
+            self.assertEqual(synced_audio["micDuckWhilePlaying"], 0.35)
+            self.assertFalse(synced_audio["micGateWhilePlaying"])
 
     def test_start_ready_transition_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,7 +248,7 @@ class TestO5Runner(unittest.TestCase):
                 "log_path = Path(sys.argv[sys.argv.index('--log-file') + 1])\n"
                 "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
                 "time.sleep(0.35)\n"
-                "log_path.write_text('info: session.created ok\\n', encoding='utf-8')\n"
+                "log_path.write_text('info: session.created ok\\n23:44:55 INFO o5.main: [口播回合]  Hey! No Chinese! Try saying that in English with me.\\n', encoding='utf-8')\n"
                 "while True: time.sleep(0.1)\n",
                 encoding="utf-8",
             )
@@ -224,13 +268,14 @@ class TestO5Runner(unittest.TestCase):
 
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if state.snapshot()["session_phase"] == "active":
+                if state.snapshot()["session_phase"] == "active" and state.snapshot()["spoken_text"]:
                     break
                 time.sleep(0.1)
 
             snap = state.snapshot()
             self.assertEqual(snap["session_phase"], "active")
             self.assertEqual(snap["mood"], "hug")
+            self.assertEqual(snap["spoken_text"], "Hey! No Chinese! Try saying that in English with me.")
 
             stopped = runner.stop()
             self.assertTrue(stopped["ok"])

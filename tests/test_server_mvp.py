@@ -149,6 +149,23 @@ class TestMokuServerMVP(unittest.TestCase):
         self.assertIn("deploy_mvp.sh", pair["deploy_cmd"])
         self.assertIn("server_url", pair["payload"])
 
+    def test_topics_pool_and_rotation(self) -> None:
+        code, raw = self._get("/api/topics")
+        self.assertEqual(code, 200)
+        topics = json.loads(raw)["topics"]
+        self.assertGreaterEqual(len(topics), 24)
+
+        seen_topics = set()
+        seen_vibes = set()
+        for _ in range(5):
+            code, raw = self._get("/api/mission")
+            self.assertEqual(code, 200)
+            m = json.loads(raw)
+            seen_topics.add(m["topic"])
+            seen_vibes.add(m["opener_vibe"])
+        self.assertGreaterEqual(len(seen_topics), 4)
+        self.assertGreaterEqual(len(seen_vibes), 3)
+
     def test_auth_token_enforcement(self) -> None:
         tmp2 = tempfile.TemporaryDirectory()
         srv = MokuServer(

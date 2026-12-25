@@ -57,7 +57,22 @@ DEFAULT_MOOD_PHRASES = {
     "thanks": "Great talk today!",
 }
 
-DEFAULT_TOPIC = "What made you smile or annoyed at your desk today?"
+DEFAULT_TOPICS = (
+    "Grab the weirdest thing on your desk and sell it to me in 15 seconds!",
+    "Coffee vs. tea vs. sheer willpower: what runs your morning?",
+    "Would you rather have a 4-day work week or work from anywhere forever?",
+    "Quick roleplay: you're ordering food at a noisy cafe in New York!",
+    "What tiny annoyance today nearly broke your patience?",
+    "If you won a free weekend flight tomorrow, where are you landing?",
+    "Unpopular opinion: what overrated food or movie do you dislike?",
+    "Show Moku your mug or keyboard and tell its backstory.",
+    "Are you an early bird or a certified night owl?",
+    "If AI handled one boring chore forever, which one goes first?",
+    "Quick debate: physical books, e-readers, or audiobooks?",
+    "Explain what you do for work as if Moku were a curious 10-year-old!",
+)
+DEFAULT_TOPIC = DEFAULT_TOPICS[0]
+OPENER_VIBES = ("curious_friend", "playful_tease", "quick_story", "hot_take", "mini_roleplay", "show_and_tell")
 
 DEFAULT_FLASHCARDS = (
     {
@@ -113,7 +128,7 @@ DEFAULT_FLASHCARDS = (
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
-def normalize_phrase(text: str | None, max_len: int = 64) -> str:
+def normalize_phrase(text: str | None, max_len: int = 260) -> str:
     if text is None:
         return ""
     cleaned = _WHITESPACE_RE.sub(" ", str(text)).strip()
@@ -185,6 +200,9 @@ class MokuState:
         self._voice_level = 0.0
         self._renderer = "frames"
         self._poke_seq = 0
+        self._spoken_text = ""
+        self._spoken_updated_at = 0.0
+        self._offline_topic_idx = 0
 
         self._load_persisted()
         if initial_volume is not None:
@@ -330,6 +348,8 @@ class MokuState:
             self._session_phase = "connecting"
             self._session_started_at = time.monotonic()
             self._speed_dirty_in_session = False
+            self._spoken_text = ""
+            self._spoken_updated_at = 0.0
             self._mood = "sleepy"
             self._phrase = f"Waking up... ({label})"
             self._mood_revert_at = None
@@ -358,6 +378,8 @@ class MokuState:
             self._session_phase = ""
             self._session_started_at = 0.0
             self._speed_dirty_in_session = False
+            self._spoken_text = ""
+            self._spoken_updated_at = 0.0
             if error:
                 self._mood = "cry"
                 self._phrase = normalize_phrase(error, max_len=36)
@@ -385,7 +407,7 @@ class MokuState:
         target_phrase = (
             DEFAULT_MOOD_PHRASES[target_mood]
             if phrase is None
-            else normalize_phrase(phrase, max_len=64)
+            else normalize_phrase(phrase, max_len=260)
         )
         with self._lock:
             prev_mood = self._mood
@@ -397,7 +419,7 @@ class MokuState:
                 self._mood_revert_at = time.monotonic() + float(duration_s)
                 self._revert_mood = normalize_mood(revert_mood) if revert_mood is not None else prev_mood
                 self._revert_phrase = (
-                    normalize_phrase(revert_phrase, max_len=64) if revert_phrase is not None else prev_phrase
+                    normalize_phrase(revert_phrase, max_len=260) if revert_phrase is not None else prev_phrase
                 )
             else:
                 self._mood_revert_at = None
@@ -547,13 +569,18 @@ class MokuState:
                     self._server_synced = True
                 return {
                     "ok": True,
-                    "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=120),
+                    "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=140),
+                    "opener_vibe": str(remote.get("opener_vibe") or OPENER_VIBES[0]),
                     "streak_days": int(remote.get("streak_days") or self._streak_days),
                     "pending_cards": int(remote.get("pending_cards") or 0),
                     "speaking_speed": self._speed,
                     "review_cards": list(remote.get("review_cards") or [])[:2],
                 }
         with self._lock:
+            topic = DEFAULT_TOPICS[self._offline_topic_idx % len(DEFAULT_TOPICS)]
+            vibe = OPENER_VIBES[self._offline_topic_idx % len(OPENER_VIBES)]
+            self._offline_topic_idx += 1
+            self._topic = topic
             cards = self._build_cards_locked()
             unmastered = [c for c in cards if not c["mastered"]]
             review = [
@@ -565,7 +592,8 @@ class MokuState:
             ]
             return {
                 "ok": True,
-                "topic": self._topic,
+                "topic": topic,
+                "opener_vibe": vibe,
                 "streak_days": self._streak_days,
                 "pending_cards": len(unmastered),
                 "speaking_speed": self._speed,
@@ -699,6 +727,18 @@ class MokuState:
             self._poke_seq += 1
             return {"ok": True, "poke_seq": self._poke_seq}
 
+    def set_spoken_text(self, text: str, append: bool = False) -> None:
+        cleaned = normalize_phrase(text, max_len=420)
+        if not cleaned:
+            return
+        with self._lock:
+            if append and self._spoken_text:
+                self._spoken_text = normalize_phrase(f"{self._spoken_text} {cleaned}", max_len=420)
+            else:
+                self._spoken_text = cleaned
+            self._spoken_updated_at = time.time()
+            self._phrase = self._spoken_text
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             cards = self._build_cards_locked()
@@ -739,4 +779,6 @@ class MokuState:
                 "voice_level": round(self._voice_level, 2),
                 "renderer": self._renderer,
                 "poke_seq": self._poke_seq,
+                "spoken_text": self._spoken_text,
+                "spoken_updated_at": round(self._spoken_updated_at, 3),
             }

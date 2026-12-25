@@ -33,9 +33,13 @@ SPEED_DIRECTIVES = {
 }
 _PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
 _AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
+DEFAULT_VOLUME_SCALE = 0.3
+MAX_O5_OUTPUT_VOLUME = 30
+DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
 _HWREF_DB_RE = re.compile(r"mic=(-?\d+(?:\.\d+)?)\s+out=(-?\d+(?:\.\d+)?)\s+dbfs", re.IGNORECASE)
 _REF_ACTIVE_RE = re.compile(r"ref_active=(\d+)%", re.IGNORECASE)
 _DOWN_KB_RE = re.compile(r"下行\s*(\d+(?:\.\d+)?)\s*kb/s", re.IGNORECASE)
+_SPOKEN_TURN_RE = re.compile(r"\[口播回合\]\s*(.+)")
 
 
 def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
@@ -99,6 +103,45 @@ def read_system_volume(configs_path: Path = Path("/boot/configs"), fallback: int
     except Exception:
         pass
     return fallback
+
+
+def read_system_volume_scale(
+    configs_path: Path = Path("/boot/configs"),
+    fallback: float = DEFAULT_VOLUME_SCALE,
+) -> float:
+    """Read MaixCAM2 audio output volume scale (0 < s <= 1) from /boot/configs."""
+    try:
+        if not configs_path.is_file():
+            return fallback
+        for line in configs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() == "maix_audio_output_volume_scale" and v.strip():
+                val = float(v.strip())
+                if 0.0 < val <= 1.0:
+                    return val
+    except Exception:
+        pass
+    return fallback
+
+
+def map_ui_volume_to_o5(
+    ui_volume: int,
+    scale: float = DEFAULT_VOLUME_SCALE,
+    max_output: int = MAX_O5_OUTPUT_VOLUME,
+) -> int:
+    """Map UI/system volume (0-100) into O5 Harness AEC-safe outputVolume range."""
+    v = max(0, min(100, int(ui_volume)))
+    if v == 0:
+        return 0
+    try:
+        s_val = float(scale)
+    except (TypeError, ValueError):
+        s_val = DEFAULT_VOLUME_SCALE
+    s = s_val if (0.0 < s_val <= 1.0) else DEFAULT_VOLUME_SCALE
+    return max(1, min(int(max_output), int(round(v * s))))
 
 
 def find_o5_harness_dir(candidates: list[Path] | None = None) -> Path | None:
@@ -181,31 +224,45 @@ class O5Runner:
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             pid = self._proc.pid if running and self._proc is not None else None
+            sys_vol = read_system_volume(self.system_configs_path, fallback=65)
+            vol_scale = read_system_volume_scale(self.system_configs_path)
             return {
                 "running": running,
                 "pid": pid,
                 "mode": self._active_mode if running else "",
                 "log_file": str(self._active_log),
-                "system_volume": read_system_volume(self.system_configs_path, fallback=65),
+                "system_volume": sys_vol,
+                "o5_output_volume": map_ui_volume_to_o5(sys_vol, scale=vol_scale),
             }
 
     def _sync_config_volume(self, cfg_path: Path, explicit_volume: int | None = None, speed: str | None = None) -> int | None:
         if not cfg_path.is_file():
             return None
         try:
-            sys_vol = (
+            ui_vol = (
                 max(0, min(100, int(explicit_volume)))
                 if explicit_volume is not None
                 else read_system_volume(self.system_configs_path, fallback=65)
             )
+            vol_scale = read_system_volume_scale(self.system_configs_path)
+            o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
             changed = False
             audio_sec = data.setdefault("audio", {})
-            if audio_sec.get("outputVolume") != sys_vol:
-                audio_sec["outputVolume"] = sys_vol
+            if audio_sec.get("outputVolume") != o5_vol:
+                audio_sec["outputVolume"] = o5_vol
                 changed = True
+            for k, v in (
+                ("echoCancel", True),
+                ("residualEchoGuard", True),
+                ("micDuckWhilePlaying", DEFAULT_MIC_DUCK_WHILE_PLAYING),
+                ("micGateWhilePlaying", False),
+            ):
+                if audio_sec.get(k) != v:
+                    audio_sec[k] = v
+                    changed = True
             if speed is not None:
                 fg_sec = data.setdefault("foreground", {})
                 updated_prompt = apply_speed_to_prompt(fg_sec.get("taskPrompt", ""), speed)
@@ -217,7 +274,7 @@ class O5Runner:
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, cfg_path)
-            return sys_vol
+            return o5_vol
         except Exception:
             return None
 
@@ -262,7 +319,7 @@ class O5Runner:
                 if vol <= 0:
                     subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "on"], stderr=subprocess.DEVNULL, timeout=2)
                 else:
-                    target_gain = max(0, min(38, self._alsa_base_gain + round((vol - self._session_start_volume) * 0.4)))
+                    target_gain = max(0, min(24, self._alsa_base_gain + round((vol - self._session_start_volume) * 0.2)))
                     subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
                     for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
                         subprocess.run(
@@ -333,6 +390,24 @@ class O5Runner:
                 level = max(level, min(1.0, 0.40 + down_kb / 60.0))
         return max(0.0, min(1.0, level))
 
+    def _read_new_lines(self, path: Path, pos_attr: str) -> list[str]:
+        try:
+            if not path.is_file():
+                return []
+            size = path.stat().st_size
+            pos = int(getattr(self, pos_attr, 0))
+            if size < pos:
+                pos = 0
+            if size == pos:
+                return []
+            with path.open("rb") as fh:
+                fh.seek(pos)
+                chunk = fh.read(65536)
+                setattr(self, pos_attr, pos + len(chunk))
+            return chunk.decode("utf-8", errors="ignore").splitlines()
+        except OSError:
+            return []
+
     def _watch_loop(
         self,
         proc: subprocess.Popen,
@@ -342,6 +417,9 @@ class O5Runner:
     ) -> None:
         switched_happy = False
         marked_active = False
+        self._log_read_pos = 0
+        self._last_spoken_ts = 0.0
+        self._turn_interrupted = True
         while not self._stop_event.is_set():
             if proc.poll() is not None:
                 if not self._stop_event.is_set():
@@ -349,12 +427,29 @@ class O5Runner:
                     self.state.set_voice_level(0.0)
                     self.state.exit_session(error=f"O5 exited ({rc})" if rc else None)
                 return
+
+            new_lines = self._read_new_lines(log_path, "_log_read_pos")
+            now_mono = time.monotonic()
+            for ln in new_lines:
+                if "[打断]" in ln:
+                    self._turn_interrupted = True
+                m_say = _SPOKEN_TURN_RE.search(ln)
+                if m_say:
+                    spoken = m_say.group(1).strip()
+                    if spoken:
+                        append = (not self._turn_interrupted) and (now_mono - self._last_spoken_ts <= 1.5)
+                        self.state.set_spoken_text(spoken, append=append)
+                        self._last_spoken_ts = now_mono
+                        self._turn_interrupted = False
+                if "播放通道就绪" in ln:
+                    self.state.set_voice_level(0.65)
+
             text = self._read_combined_tail(log_path, stderr_path, max_bytes=16384)
             if not marked_active:
                 if any(marker in text for marker in READY_MARKERS):
                     self.state.mark_session_active()
                     marked_active = True
-                elif not switched_happy and (time.monotonic() - started_at) >= self.almost_ready_s:
+                elif not switched_happy and (now_mono - started_at) >= self.almost_ready_s:
                     snap = self.state.snapshot()
                     if snap["mode"] == "session" and snap["session_phase"] == "connecting":
                         self.state.set_mood("happy", "Almost ready...")

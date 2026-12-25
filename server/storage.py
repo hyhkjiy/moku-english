@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from topics import FALLBACK_TOPICS
+from topics import FALLBACK_TOPICS, OPENER_VIBES
 
 SEED_TIPS: tuple[dict[str, str], ...] = (
     {
@@ -157,22 +158,25 @@ class MokuStore:
                         """,
                         (row["id"], row["user_said"], row["native_way"], row["reason"], now),
                     )
-            topic_count = self._conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-            if topic_count == 0:
-                for idx, item in enumerate(FALLBACK_TOPICS):
-                    self._conn.execute(
-                        """
-                        INSERT OR IGNORE INTO topics (title, summary, url, source, active, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (item["title"], item["summary"], item["url"], item["source"], 1 if idx == 0 else 0, now),
-                    )
+            self._ensure_builtin_topics_locked(now)
             if self._get_meta_locked("streak_days") is None:
                 self._set_meta_locked("streak_days", "0")
             if self._get_meta_locked("last_practice_date") is None:
                 self._set_meta_locked("last_practice_date", "")
             self._conn.commit()
             self.write_notebook_md()
+
+    def _ensure_builtin_topics_locked(self, now: str | None = None) -> None:
+        ts = now or _now_iso()
+        has_active = self._conn.execute("SELECT 1 FROM topics WHERE active = 1 LIMIT 1").fetchone() is not None
+        for idx, item in enumerate(FALLBACK_TOPICS):
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO topics (title, summary, url, source, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (item["title"], item["summary"], item["url"], item["source"], 1 if (not has_active and idx == 0) else 0, ts),
+            )
 
     def _get_meta_locked(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -351,9 +355,66 @@ class MokuStore:
                 "sessions_count": sessions_count,
             }
 
+    def _rotate_topic_locked(self) -> tuple[dict[str, Any], list[str], str]:
+        all_rows = self._conn.execute("SELECT * FROM topics ORDER BY id ASC").fetchall()
+        if not all_rows:
+            fallback = {
+                "id": 0,
+                "title": FALLBACK_TOPICS[0]["title"],
+                "summary": FALLBACK_TOPICS[0]["summary"],
+                "url": "",
+                "source": "builtin",
+                "active": True,
+                "created_at": _now_iso(),
+            }
+            return fallback, [], OPENER_VIBES[0]
+
+        recent_raw = self._get_meta_locked("recent_topic_ids") or "[]"
+        try:
+            recent = [int(x) for x in json.loads(recent_raw) if isinstance(x, (int, float, str))]
+        except Exception:
+            recent = []
+        last_id = recent[-1] if recent else None
+        opener_idx = int(self._get_meta_locked("opener_idx") or 0)
+
+        # Respect a newly activated custom topic if it wasn't just served
+        chosen = None
+        active_row = self._conn.execute("SELECT * FROM topics WHERE active = 1 ORDER BY id DESC LIMIT 1").fetchone()
+        if active_row is not None and active_row["source"] == "custom" and int(active_row["id"]) != last_id:
+            chosen = active_row
+
+        if chosen is None:
+            recent_set = set(recent[-12:])
+            pool = [r for r in all_rows if int(r["id"]) not in recent_set]
+            if not pool:
+                # Reset rotation window while avoiding immediate back-to-back repeat
+                pool = [r for r in all_rows if int(r["id"]) != last_id] or list(all_rows)
+                recent = [last_id] if last_id is not None else []
+            # Favor custom & HN topics softly, then deterministic spread across builtins
+            custom_hn = [r for r in pool if r["source"] in ("custom", "hn")]
+            pick_pool = custom_hn if (custom_hn and opener_idx % 2 == 1) else pool
+            chosen = pick_pool[opener_idx % len(pick_pool)]
+
+        chosen_id = int(chosen["id"])
+        self._conn.execute("UPDATE topics SET active = 0")
+        self._conn.execute("UPDATE topics SET active = 1 WHERE id = ?", (chosen_id,))
+        recent.append(chosen_id)
+        self._set_meta_locked("recent_topic_ids", json.dumps(recent[-16:]))
+        vibe = OPENER_VIBES[opener_idx % len(OPENER_VIBES)]
+        self._set_meta_locked("opener_idx", str(opener_idx + 1))
+        self._conn.commit()
+
+        alt_titles = [
+            str(r["title"])
+            for r in all_rows
+            if int(r["id"]) != chosen_id
+        ]
+        alts = [alt_titles[(opener_idx + k) % len(alt_titles)] for k in range(min(2, len(alt_titles)))]
+        return self._row_to_topic(chosen), alts, vibe
+
     def get_mission(self) -> dict[str, Any]:
         with self._lock:
-            topic = self._active_topic_locked()
+            topic, alt_topics, opener_vibe = self._rotate_topic_locked()
             streak = int(self._get_meta_locked("streak_days") or 0)
             pending_rows = self._conn.execute(
                 "SELECT * FROM tips WHERE mastered = 0 ORDER BY created_at DESC"
@@ -370,6 +431,8 @@ class MokuStore:
                 "ok": True,
                 "topic": topic["title"],
                 "topic_summary": topic["summary"],
+                "opener_vibe": opener_vibe,
+                "alt_topics": alt_topics,
                 "streak_days": streak,
                 "pending_cards": len(pending_rows),
                 "review_cards": review,

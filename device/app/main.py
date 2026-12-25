@@ -36,6 +36,12 @@ STAGE_X = (W - STAGE_W) // 2  # 170
 STAGE_Y = 46
 RECT_STAGE = (120, 46, 400, 266)
 
+SESSION_STAGE_W, SESSION_STAGE_H = 300, 208
+SESSION_STAGE_X = (W - SESSION_STAGE_W) // 2  # 170
+SESSION_STAGE_Y = 44
+RECT_SESSION_STAGE = (120, 44, 400, 208)
+RECT_SESSION_BUBBLE = (20, 256, 600, 132)
+
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 BUSY_FILE = Path("/maixapp/modelbest/run/busy")
 FRAMES_DIR = SCRIPT_DIR / "frames"
@@ -210,6 +216,53 @@ def _wrap_text(image_mod, text: str, max_width: int, scale: float, max_lines: in
     return lines
 
 
+def _wrap_text_all(image_mod, text: str, max_width: int, scale: float) -> list[str]:
+    """Wrap text across as many lines as needed without truncating any words."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if _text_size(image_mod, text, scale)[0] <= max_width:
+        return [text]
+
+    lines: list[str] = []
+    words = text.split(" ")
+    if len(words) > 1:
+        cur = ""
+        for word in words:
+            cand = f"{cur} {word}".strip() if cur else word
+            if _text_size(image_mod, cand, scale)[0] <= max_width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                if _text_size(image_mod, word, scale)[0] <= max_width:
+                    cur = word
+                else:
+                    chunk = ""
+                    for ch in word:
+                        if _text_size(image_mod, chunk + ch, scale)[0] <= max_width:
+                            chunk += ch
+                        else:
+                            if chunk:
+                                lines.append(chunk)
+                            chunk = ch
+                    cur = chunk
+        if cur:
+            lines.append(cur)
+    else:
+        cur = ""
+        for ch in text:
+            if _text_size(image_mod, cur + ch, scale)[0] <= max_width:
+                cur += ch
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = ch
+        if cur:
+            lines.append(cur)
+    return lines
+
+
 def _draw_centered_text(canvas, image_mod, cx: int, y: int, text: str, color, scale: float) -> int:
     tw, th = _text_size(image_mod, text, scale)
     tx = int(cx - tw / 2)
@@ -324,6 +377,10 @@ class MokuDeviceApp:
         self._stage_moved = 0.0
         self._stage_last = (0, 0)
         self._last_poke_seq = 0
+        self._last_subtitle_key = ""
+        self._subtitle_page = 0
+        self._subtitle_page_at = 0.0
+        self._subtitle_pages = 1
 
         self._cur_mood = ""
         self._frame_idx = 0
@@ -354,6 +411,8 @@ class MokuDeviceApp:
                 return "open_controls"
             if in_rect(x, y, RECT_BTN_STOP_SESSION):
                 return "stop_session"
+            if in_rect(x, y, RECT_SESSION_BUBBLE) and self._subtitle_pages > 1:
+                return "next_subtitle_page"
             return None
         if mode == "flashcard":
             if in_rect(x, y, RECT_BACK):
@@ -417,6 +476,9 @@ class MokuDeviceApp:
             self.o5_runner.start(mode="omni")
         elif btn == "stop_session":
             self.o5_runner.stop()
+        elif btn == "next_subtitle_page":
+            self._subtitle_page = (self._subtitle_page + 1) % max(1, self._subtitle_pages)
+            self._subtitle_page_at = time.monotonic()
         return False
 
     def _advance_sprite(self, mood: str, now: float):
@@ -447,17 +509,79 @@ class MokuDeviceApp:
         _draw_box(canvas, RECT_BUBBLE, c["surface"], border=c["border"], border_w=2)
         bx, by, bw, bh = RECT_BUBBLE
         max_tw = bw - 36
-        scale = 0.92
-        lines = _wrap_text(self.image, phrase, max_tw, scale, max_lines=1)
-        if _text_size(self.image, phrase, scale)[0] > max_tw:
-            scale = 0.76
-            lines = _wrap_text(self.image, phrase, max_tw, scale, max_lines=2)
-        line_h = int(28 * scale) + 4
-        total_h = len(lines) * line_h - 4
+        chosen_scale = 0.56
+        chosen_lines: list[str] = []
+        for sc in (0.86, 0.72, 0.62, 0.56):
+            lines = _wrap_text_all(self.image, phrase, max_tw, sc)
+            lh = int(28 * sc) + 3
+            if len(lines) * lh <= bh - 12:
+                chosen_scale = sc
+                chosen_lines = lines
+                break
+        if not chosen_lines:
+            chosen_lines = _wrap_text_all(self.image, phrase, max_tw, 0.56)[:2]
+        line_h = int(28 * chosen_scale) + 3
+        total_h = len(chosen_lines) * line_h - 3
         yy = by + (bh - total_h) // 2 - 2
-        for line in lines:
-            _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], scale)
+        for line in chosen_lines:
+            _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], chosen_scale)
             yy += line_h
+
+    def _draw_session_subtitle(self, text: str, now: float) -> None:
+        c = self.c
+        canvas = self.canvas
+        rect = RECT_SESSION_BUBBLE
+        _draw_box(canvas, rect, c["surface"], border=c["border"], border_w=2)
+        bx, by, bw, bh = rect
+        max_tw = bw - 36
+        max_th = bh - 18
+        display_text = (text or "").strip()
+
+        if display_text != self._last_subtitle_key:
+            self._last_subtitle_key = display_text
+            self._subtitle_page = 0
+            self._subtitle_page_at = now
+
+        # Choose the largest readable scale where ALL lines fit without truncation
+        chosen_scale = 0.56
+        chosen_lines: list[str] = []
+        fits = False
+        for sc in (0.80, 0.68, 0.58, 0.54):
+            lines = _wrap_text_all(self.image, display_text, max_tw, sc)
+            lh = int(28 * sc) + 5
+            if len(lines) * lh <= max_th:
+                chosen_scale = sc
+                chosen_lines = lines
+                fits = True
+                break
+
+        if fits:
+            self._subtitle_pages = 1
+            page_lines = chosen_lines
+            line_h = int(28 * chosen_scale) + 5
+        else:
+            chosen_scale = 0.56
+            all_lines = _wrap_text_all(self.image, display_text, max_tw, chosen_scale)
+            line_h = int(28 * chosen_scale) + 5
+            per_page = max(1, max_th // line_h)
+            pages = max(1, (len(all_lines) + per_page - 1) // per_page)
+            self._subtitle_pages = pages
+            if now - self._subtitle_page_at >= 3.2:
+                self._subtitle_page = (self._subtitle_page + 1) % pages
+                self._subtitle_page_at = now
+            pidx = self._subtitle_page % pages
+            page_lines = all_lines[pidx * per_page : (pidx + 1) * per_page]
+
+        total_h = len(page_lines) * line_h - 5
+        yy = by + (bh - total_h) // 2 - 2
+        for line in page_lines:
+            _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], chosen_scale)
+            yy += line_h
+
+        if self._subtitle_pages > 1:
+            ind = f"{(self._subtitle_page % self._subtitle_pages) + 1}/{self._subtitle_pages}"
+            iw, _ = _text_size(self.image, ind, 0.46)
+            canvas.draw_string(bx + bw - iw - 12, by + bh - 20, ind, c["muted"], scale=0.46, wrap=False)
 
     def _pill_label(self, snap: dict[str, Any]) -> str:
         vol = int(snap.get("volume", 76))
@@ -465,16 +589,26 @@ class MokuDeviceApp:
         spd_lbl = snap.get("speed_label") or "正常"
         return f"{vol_txt} · {spd_lbl}"
 
-    def _draw_moku_stage(self, snap: dict[str, Any], now: float) -> None:
+    def _draw_moku_stage(
+        self,
+        snap: dict[str, Any],
+        now: float,
+        stage_x: int = STAGE_X,
+        stage_y: int = STAGE_Y,
+        stage_w: int = STAGE_W,
+        stage_h: int = STAGE_H,
+    ) -> None:
         if self.moku3d.available:
             stage_img = self.moku3d.render_maix_image(
                 self.image,
                 snap,
                 now=now,
                 voice_level=float(snap.get("voice_level") or 0.0),
+                width=stage_w,
+                height=stage_h,
             )
             if stage_img is not None:
-                self.canvas.draw_image(STAGE_X, STAGE_Y, stage_img)
+                self.canvas.draw_image(stage_x, stage_y, stage_img)
                 return
         if self.frames is not None:
             sprite = self._advance_sprite(snap["mood"], now)
@@ -535,14 +669,22 @@ class MokuDeviceApp:
         pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
         self._draw_button(RECT_CTRL_PILL_SESSION, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
 
-        # 3D Liquid Moku (or fallback PNG sprite)
-        self._draw_moku_stage(snap, now)
+        # 3D Liquid Moku (compact stage to leave generous room for full-text subtitles)
+        self._draw_moku_stage(
+            snap,
+            now,
+            stage_x=SESSION_STAGE_X,
+            stage_y=SESSION_STAGE_Y,
+            stage_w=SESSION_STAGE_W,
+            stage_h=SESSION_STAGE_H,
+        )
 
-        # Live bubble
-        self._draw_bubble(snap["phrase"] or "")
+        # Full-text speech subtitle card (auto-scales & auto-pages; never truncates)
+        subtitle = snap.get("spoken_text") or snap.get("phrase") or ""
+        self._draw_session_subtitle(subtitle, now)
 
         # Bottom hint + prominent Stop button
-        hint = "拖转/戳戳 Moku · 点右上调音量" if phase == "active" else "正在连接 MiniCPM-o 5..."
+        hint = "拖转/戳戳 Moku · 说中文会生气" if phase == "active" else "正在连接 MiniCPM-o 5..."
         canvas.draw_string(28, 420, hint, c["muted"], scale=0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
@@ -717,6 +859,7 @@ class MokuDeviceApp:
                 mode_cur = snap_cur["mode"]
                 ctrl_open = bool(snap_cur.get("controls_open", False))
                 on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
+                stage_rect = RECT_SESSION_STAGE if mode_cur == "session" else RECT_STAGE
 
                 if pressed:
                     if not self._was_pressed:
@@ -726,7 +869,7 @@ class MokuDeviceApp:
                         if btn is not None:
                             self._pressed_btn = btn
                             self._stage_touch = False
-                        elif on_stage_view and in_rect(x, y, RECT_STAGE):
+                        elif on_stage_view and in_rect(x, y, stage_rect):
                             self._pressed_btn = None
                             self._stage_touch = True
                             self._stage_moved = 0.0
