@@ -21,9 +21,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge import MokuBridgeServer
-from o5_runner import O5Runner
+from o5_runner import O5Runner, read_system_volume
 from server_client import DeviceServerClient
-from state import MokuState, VALID_MOODS
+from state import MokuState, SPEED_DESCS, SPEED_LABELS, SPEED_TAGS, VALID_MOODS
 
 W, H = 640, 480
 SPRITE_SIZE = 260
@@ -39,6 +39,8 @@ DEFAULT_DATA_DIR = Path(os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_engl
 # Hit regions (x, y, w, h)
 RECT_EXIT = (560, 6, 68, 34)
 RECT_BACK = (548, 6, 80, 34)
+RECT_CTRL_PILL_DESK = (388, 6, 164, 34)
+RECT_CTRL_PILL_SESSION = (452, 6, 164, 34)
 RECT_SPRITE = (SPRITE_X, SPRITE_Y, SPRITE_SIZE, SPRITE_SIZE)
 RECT_BUBBLE = (24, 314, 592, 68)
 RECT_BTN_AUDIO = (24, 396, 186, 68)
@@ -48,6 +50,14 @@ RECT_CARD_BOX = (24, 54, 592, 328)
 RECT_BTN_MASTER = (24, 396, 288, 68)
 RECT_BTN_NEXT = (328, 396, 288, 68)
 RECT_BTN_STOP_SESSION = (360, 396, 256, 68)
+# Quick Controls overlay hit regions
+RECT_VOL_MINUS = (46, 106, 84, 68)
+RECT_VOL_PLUS = (510, 106, 84, 68)
+RECT_SPD_SLOW = (46, 252, 174, 68)
+RECT_SPD_NORMAL = (234, 252, 174, 68)
+RECT_SPD_FAST = (422, 252, 174, 68)
+RECT_CTRL_LEFT = (24, 396, 200, 68)
+RECT_CTRL_DONE = (240, 396, 376, 68)
 
 
 def in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
@@ -274,7 +284,12 @@ class MokuDeviceApp:
         self.c = _init_colors(image)
 
         self.server_client = DeviceServerClient(data_dir=DEFAULT_DATA_DIR)
-        self.state = MokuState(data_dir=DEFAULT_DATA_DIR, server_client=self.server_client)
+        init_vol = read_system_volume() if Path("/boot/configs").is_file() else None
+        self.state = MokuState(
+            data_dir=DEFAULT_DATA_DIR,
+            server_client=self.server_client,
+            initial_volume=init_vol,
+        )
         self.o5_runner = O5Runner(
             state=self.state,
             default_config=Path(self.server_client.o5_config_path),
@@ -299,8 +314,26 @@ class MokuDeviceApp:
     def _request_stop(self, _signum=None, _frame=None) -> None:
         self._stop_requested = True
 
-    def _hit_button(self, x: int, y: int, mode: str) -> str | None:
+    def _hit_button(self, x: int, y: int, mode: str, controls_open: bool = False) -> str | None:
+        if controls_open:
+            if in_rect(x, y, RECT_BACK) or in_rect(x, y, RECT_CTRL_DONE):
+                return "ctrl_close"
+            if in_rect(x, y, RECT_VOL_MINUS):
+                return "vol_minus"
+            if in_rect(x, y, RECT_VOL_PLUS):
+                return "vol_plus"
+            if in_rect(x, y, RECT_SPD_SLOW):
+                return "spd_slow"
+            if in_rect(x, y, RECT_SPD_NORMAL):
+                return "spd_normal"
+            if in_rect(x, y, RECT_SPD_FAST):
+                return "spd_fast"
+            if in_rect(x, y, RECT_CTRL_LEFT):
+                return "ctrl_left"
+            return None
         if mode == "session":
+            if in_rect(x, y, RECT_CTRL_PILL_SESSION):
+                return "open_controls"
             if in_rect(x, y, RECT_BTN_STOP_SESSION):
                 return "stop_session"
             return None
@@ -315,6 +348,8 @@ class MokuDeviceApp:
 
         if in_rect(x, y, RECT_EXIT):
             return "exit"
+        if in_rect(x, y, RECT_CTRL_PILL_DESK):
+            return "open_controls"
         if in_rect(x, y, RECT_BTN_AUDIO):
             return "audio"
         if in_rect(x, y, RECT_BTN_OMNI):
@@ -328,7 +363,29 @@ class MokuDeviceApp:
             return False
         if btn == "exit":
             return True
-        if btn == "back":
+        if btn == "open_controls":
+            self.state.open_controls()
+        elif btn == "ctrl_close":
+            self.state.close_controls()
+        elif btn == "vol_minus":
+            res = self.state.step_volume(-10)
+            self.o5_runner.apply_live_volume(res["volume"])
+        elif btn == "vol_plus":
+            res = self.state.step_volume(10)
+            self.o5_runner.apply_live_volume(res["volume"])
+        elif btn in ("spd_slow", "spd_normal", "spd_fast"):
+            spd = btn.split("_", 1)[1]
+            self.state.set_speed(spd)
+            self.o5_runner.apply_speed(spd)
+        elif btn == "ctrl_left":
+            snap = self.state.snapshot()
+            if snap["mode"] == "session" and snap.get("speed_dirty_in_session"):
+                self.state.close_controls()
+                threading.Thread(target=self.o5_runner.restart_current_session, daemon=True).start()
+            else:
+                res = self.state.toggle_mute()
+                self.o5_runner.apply_live_volume(res["volume"])
+        elif btn == "back":
             self.state.set_mode("desk")
         elif btn == "open_card":
             self.state.set_mode("flashcard")
@@ -384,6 +441,12 @@ class MokuDeviceApp:
             _draw_centered_text(canvas, self.image, bx + bw // 2, yy, line, c["ink"], scale)
             yy += line_h
 
+    def _pill_label(self, snap: dict[str, Any]) -> str:
+        vol = int(snap.get("volume", 76))
+        vol_txt = "静音" if vol == 0 else f"{vol}%"
+        spd_lbl = snap.get("speed_label") or "正常"
+        return f"{vol_txt} · {spd_lbl}"
+
     def _render_desk(self, snap: dict[str, Any], now: float) -> None:
         c = self.c
         canvas = self.canvas
@@ -395,13 +458,11 @@ class MokuDeviceApp:
         mood = snap["mood"]
         streak = snap["streak_days"]
         pending = snap["pending_count"]
-        sync_tag = "在线" if snap.get("server_synced") else "离线"
         header_left = f"Moku · {mood}   连胜 {streak}天"
         canvas.draw_string(38, 12, header_left, c["ink"], scale=0.60, wrap=False)
 
-        right_label = f"{sync_tag} · 待复习 {pending}"
-        pw, _ = _text_size(self.image, right_label, 0.56)
-        canvas.draw_string(RECT_EXIT[0] - pw - 14, 14, right_label, c["muted"], scale=0.56, wrap=False)
+        pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
+        self._draw_button(RECT_CTRL_PILL_DESK, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
 
         exit_fill = c["charcoal_press"] if self._pressed_btn == "exit" else c["surface"]
         self._draw_button(RECT_EXIT, "退出", exit_fill, c["danger"], border=c["border"], scale=0.56)
@@ -420,7 +481,7 @@ class MokuDeviceApp:
 
         self._draw_button(RECT_BTN_AUDIO, "闲聊 Audio", audio_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
-        self._draw_button(RECT_BTN_CARD, "复习闪卡", card_fill, c["white"], scale=0.74)
+        self._draw_button(RECT_BTN_CARD, f"闪卡 ({pending})", card_fill, c["white"], scale=0.72)
 
     def _render_session(self, snap: dict[str, Any], now: float) -> None:
         c = self.c
@@ -437,11 +498,10 @@ class MokuDeviceApp:
             mode_label = "Omni 看物中" if smode == "omni" else "Audio 对话中"
         else:
             mode_label = "Omni 连接中..." if smode == "omni" else "Audio 连接中..."
-        canvas.draw_string(38, 12, f"{mode_label}   {elapsed}", c["ink"], scale=0.62, wrap=False)
+        canvas.draw_string(38, 12, f"{mode_label}  {elapsed}", c["ink"], scale=0.60, wrap=False)
 
-        streak_txt = f"连胜 {snap['streak_days']}天"
-        sw, _ = _text_size(self.image, streak_txt, 0.58)
-        canvas.draw_string(W - sw - 24, 13, streak_txt, c["muted"], scale=0.58, wrap=False)
+        pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
+        self._draw_button(RECT_CTRL_PILL_SESSION, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
 
         # Sprite
         sprite = self._advance_sprite(snap["mood"], now)
@@ -451,11 +511,100 @@ class MokuDeviceApp:
         self._draw_bubble(snap["phrase"] or "")
 
         # Bottom hint + prominent Stop button
-        hint = "说话即可打断 · 直接开口聊" if phase == "active" else "正在连接 MiniCPM-o 5..."
-        canvas.draw_string(28, 420, hint, c["muted"], scale=0.62, wrap=False)
+        hint = "说话即可打断 · 点右上调音量" if phase == "active" else "正在连接 MiniCPM-o 5..."
+        canvas.draw_string(28, 420, hint, c["muted"], scale=0.60, wrap=False)
 
         stop_fill = c["danger_press"] if self._pressed_btn == "stop_session" else c["danger"]
         self._draw_button(RECT_BTN_STOP_SESSION, "结束对话", stop_fill, c["white"], scale=0.80)
+
+    def _render_controls(self, snap: dict[str, Any]) -> None:
+        c = self.c
+        canvas = self.canvas
+        canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
+
+        in_session = snap.get("mode") == "session"
+        vol = int(snap.get("volume", 76))
+        speed = str(snap.get("speed") or "normal")
+        dirty = bool(snap.get("speed_dirty_in_session"))
+
+        canvas.draw_circle(24, 23, 7, c["flame"], thickness=-1)
+        canvas.draw_string(38, 12, "声音与语速", c["ink"], scale=0.64, wrap=False)
+
+        back_fill = c["surface_press"] if self._pressed_btn == "ctrl_close" else c["surface"]
+        self._draw_button(RECT_BACK, "返回", back_fill, c["ink"], border=c["border"], scale=0.58)
+
+        # Card body
+        cx, cy, cw, ch = RECT_CARD_BOX
+        center_x = cx + cw // 2
+        _draw_box(canvas, RECT_CARD_BOX, c["card"], border=c["border"], border_w=2)
+
+        # Volume section
+        canvas.draw_string(cx + 24, cy + 16, "音量", c["ink"], scale=0.64, wrap=False)
+        vol_hint = "通话中实时生效" if in_session else "双向同步系统音量"
+        vhw, _ = _text_size(self.image, vol_hint, 0.52)
+        canvas.draw_string(cx + cw - vhw - 24, cy + 20, vol_hint, c["muted"], scale=0.52, wrap=False)
+
+        minus_fill = c["surface_press"] if self._pressed_btn == "vol_minus" else c["surface"]
+        plus_fill = c["surface_press"] if self._pressed_btn == "vol_plus" else c["surface"]
+        self._draw_button(RECT_VOL_MINUS, "-", minus_fill, c["ink"], border=c["border"], scale=1.15)
+        self._draw_button(RECT_VOL_PLUS, "+", plus_fill, c["ink"], border=c["border"], scale=1.15)
+
+        vol_txt = "静音" if vol == 0 else f"{vol}%"
+        vol_col = c["danger"] if vol == 0 else c["ink"]
+        _draw_centered_text(canvas, self.image, center_x, cy + 56, vol_txt, vol_col, 1.05)
+
+        # 5-segment volume bar
+        thresholds = (20, 40, 60, 80, 95)
+        seg_w, seg_h, seg_gap = 58, 12, 10
+        bar_total = len(thresholds) * seg_w + (len(thresholds) - 1) * seg_gap
+        bar_x0 = center_x - bar_total // 2
+        bar_y = cy + 104
+        for idx, th in enumerate(thresholds):
+            sx = bar_x0 + idx * (seg_w + seg_gap)
+            seg_color = c["flame"] if vol >= th else c["surface"]
+            _draw_box(canvas, (sx, bar_y, seg_w, seg_h), seg_color, border=c["border"], border_w=1)
+
+        # Divider
+        div_y = cy + 146
+        canvas.draw_line(cx + 24, div_y, cx + cw - 24, div_y, c["border"], thickness=2)
+
+        # Speed section
+        canvas.draw_string(cx + 24, div_y + 14, "语速", c["ink"], scale=0.64, wrap=False)
+        spd_hint = '下次对话生效 · 可说 "Speak slower"' if in_session else "开聊时自动注入人设节奏"
+        shw, _ = _text_size(self.image, spd_hint, 0.50)
+        canvas.draw_string(cx + cw - shw - 24, div_y + 18, spd_hint, c["flame"] if (in_session and dirty) else c["muted"], scale=0.50, wrap=False)
+
+        for key, rect in (("slow", RECT_SPD_SLOW), ("normal", RECT_SPD_NORMAL), ("fast", RECT_SPD_FAST)):
+            selected = (key == speed)
+            pressed = (self._pressed_btn == f"spd_{key}")
+            if selected:
+                fill = c["charcoal_press"] if pressed else c["charcoal"]
+                fg = c["white"]
+                brd = None
+            else:
+                fill = c["surface_press"] if pressed else c["surface"]
+                fg = c["ink"]
+                brd = c["border"]
+            label = f"{SPEED_LABELS[key]} {SPEED_TAGS[key]}"
+            self._draw_button(rect, label, fill, fg, border=brd, scale=0.68)
+
+        desc = SPEED_DESCS.get(speed, "")
+        if in_session and dirty:
+            desc = "已切换语速，点左下「重连生效」立即应用"
+        _draw_centered_text(canvas, self.image, center_x, cy + 282, desc, c["muted"], 0.56)
+
+        # Bottom action buttons
+        if in_session and dirty:
+            left_fill = c["flame_press"] if self._pressed_btn == "ctrl_left" else c["flame"]
+            self._draw_button(RECT_CTRL_LEFT, "重连生效", left_fill, c["white"], scale=0.74)
+        else:
+            mute_lbl = "恢复音量" if vol == 0 else "一键静音"
+            left_fill = c["surface_press"] if self._pressed_btn == "ctrl_left" else c["surface"]
+            self._draw_button(RECT_CTRL_LEFT, mute_lbl, left_fill, c["ink"], border=c["border"], scale=0.72)
+
+        done_lbl = "返回对话" if in_session else "完成"
+        done_fill = c["charcoal_press"] if self._pressed_btn == "ctrl_close" else c["charcoal"]
+        self._draw_button(RECT_CTRL_DONE, done_lbl, done_fill, c["white"], scale=0.78)
 
     def _render_flashcard(self, snap: dict[str, Any]) -> None:
         c = self.c
@@ -528,11 +677,11 @@ class MokuDeviceApp:
                 self.state.tick(t0)
 
                 x, y, pressed = self.ts.read()
-                snap_mode = self.state.snapshot()["mode"]
+                snap_cur = self.state.snapshot()
                 if pressed:
                     if not self._was_pressed:
                         self._was_pressed = True
-                        self._pressed_btn = self._hit_button(x, y, snap_mode)
+                        self._pressed_btn = self._hit_button(x, y, snap_cur["mode"], snap_cur.get("controls_open", False))
                     self._press_pos = (x, y)
                 elif self._was_pressed:
                     self._was_pressed = False
@@ -542,7 +691,9 @@ class MokuDeviceApp:
                         break
 
                 snap = self.state.snapshot()
-                if snap["mode"] == "flashcard":
+                if snap.get("controls_open"):
+                    self._render_controls(snap)
+                elif snap["mode"] == "flashcard":
                     self._render_flashcard(snap)
                 elif snap["mode"] == "session":
                     self._render_session(snap, t0)

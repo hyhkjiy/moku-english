@@ -115,6 +115,30 @@ class TestMokuState(unittest.TestCase):
         self.assertEqual(done2["sessions_count"], 2)
         self.assertTrue((self.data_dir / "sessions.jsonl").exists())
 
+    def test_volume_speed_and_controls_state(self) -> None:
+        self.assertEqual(self.state.set_volume(80)["volume"], 80)
+        self.assertEqual(self.state.step_volume(30)["volume"], 100)
+        self.assertEqual(self.state.toggle_mute()["volume"], 0)
+        self.assertEqual(self.state.toggle_mute()["volume"], 100)
+
+        self.assertFalse(self.state.snapshot()["controls_open"])
+        self.state.open_controls()
+        self.assertTrue(self.state.snapshot()["controls_open"])
+        self.state.close_controls()
+        self.assertFalse(self.state.snapshot()["controls_open"])
+
+        self.state.enter_session("audio")
+        res = self.state.set_speed("slow")
+        self.assertEqual(res["speed"], "slow")
+        self.assertTrue(res["speed_dirty_in_session"])
+
+        reloaded = MokuState(data_dir=self.data_dir)
+        self.assertEqual(reloaded.snapshot()["volume"], 100)
+        self.assertEqual(reloaded.snapshot()["speed"], "slow")
+
+        with self.assertRaises(ValueError):
+            self.state.set_speed("turbo")
+
 
 class TestMokuBridgeServer(unittest.TestCase):
     def setUp(self) -> None:
@@ -211,6 +235,28 @@ class TestMokuBridgeServer(unittest.TestCase):
         code, body, _ = self._post("/control", {"action": "cycle_mood"})
         self.assertEqual(code, 200)
         self.assertIn(body["mood"], VALID_MOODS)
+
+        code, body, _ = self._post("/control", {"action": "open_controls"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["controls_open"])
+
+        code, body, _ = self._post("/control", {"action": "set_volume", "volume": 60})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["volume"], 60)
+
+        code, body, _ = self._post("/control", {"action": "set_speed", "speed": "fast"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["speed"], "fast")
+
+        code, health, _ = self._get("/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(health["volume"], 60)
+        self.assertEqual(health["speed"], "fast")
+        self.assertTrue(health["controls_open"])
+
+        code, body, _ = self._post("/control", {"action": "close_controls"})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["controls_open"])
 
 
 if __name__ == "__main__":

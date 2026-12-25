@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,23 @@ DEFAULT_LOG = "/root/.config/moku_english/o5_harness.log"
 DEFAULT_PROMPT = SCRIPT_DIR / "task_prompt.txt"
 DEFAULT_TOOLS = SCRIPT_DIR / "tools.template.json"
 DEFAULT_SYSTEM_CONFIGS = Path("/boot/configs")
+
+SPEED_DIRECTIVES = {
+    "slow": "Speaking pace: SLOW (0.8x). Speak slowly, clearly, and distinctly with brief pauses between phrases, using simple everyday words.",
+    "normal": "Speaking pace: NORMAL (1.0x). Speak at a natural, relaxed everyday conversational pace.",
+    "fast": "Speaking pace: FAST (1.2x). Speak briskly and naturally like a native friend in casual conversation.",
+}
+_PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
+
+
+def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
+    """Replace or append the idempotent [SPEAKING_PACE] directive block."""
+    key = str(speed or "normal").strip().lower()
+    if key not in SPEED_DIRECTIVES:
+        key = "normal"
+    cleaned = _PACE_BLOCK_RE.sub("", str(prompt or "")).strip()
+    block = f"[SPEAKING_PACE]\n{SPEED_DIRECTIVES[key]}\n[/SPEAKING_PACE]"
+    return f"{cleaned}\n\n{block}" if cleaned else block
 
 
 def read_system_volume(configs_path: Path = DEFAULT_SYSTEM_CONFIGS, fallback: int = 65) -> int:
@@ -57,6 +75,7 @@ def build_config(
     inherit_cfg: dict[str, Any] | None = None,
     volume: int = 14,
     mode: str = "audio",
+    speed: str = "normal",
     bridge_url: str = "http://127.0.0.1:18790",
     log_file: str = DEFAULT_LOG,
 ) -> dict[str, Any]:
@@ -81,7 +100,7 @@ def build_config(
 
     fg["mode"] = mode if mode in ("audio", "omni", "video") else "audio"
     fg["autoStartSession"] = True
-    fg["taskPrompt"] = task_prompt.strip()
+    fg["taskPrompt"] = apply_speed_to_prompt(task_prompt, speed)
 
     audio["outputVolume"] = max(0, min(100, int(volume)))
     video["enabled"] = fg["mode"] != "audio"
@@ -128,6 +147,7 @@ def main() -> int:
     parser.add_argument("--prompt", type=Path, default=DEFAULT_PROMPT)
     parser.add_argument("--tools", type=Path, default=DEFAULT_TOOLS)
     parser.add_argument("--volume", default="auto", help="Speaker volume: 'auto' (follow /boot/configs) or 0-100")
+    parser.add_argument("--speed", choices=("slow", "normal", "fast"), default="normal", help="Speaking pace tier")
     parser.add_argument("--mode", choices=("audio", "omni"), default="audio")
     parser.add_argument("--bridge-url", default="http://127.0.0.1:18790")
     parser.add_argument("--log-file", default=DEFAULT_LOG)
@@ -170,6 +190,7 @@ def main() -> int:
         inherit_cfg=inherit_cfg,
         volume=resolved_volume,
         mode=args.mode,
+        speed=args.speed,
         bridge_url=args.bridge_url,
         log_file=args.log_file,
     )

@@ -26,6 +26,22 @@ VALID_MOODS = (
 )
 
 VALID_MODES = ("desk", "flashcard", "session")
+VALID_SPEEDS = ("slow", "normal", "fast")
+SPEED_LABELS = {
+    "slow": "慢速",
+    "normal": "正常",
+    "fast": "地道",
+}
+SPEED_TAGS = {
+    "slow": "0.8x",
+    "normal": "1.0x",
+    "fast": "1.2x",
+}
+SPEED_DESCS = {
+    "slow": "慢速清晰，句间停顿，适合精听",
+    "normal": "自然轻松的日常口语节奏",
+    "fast": "偏快母语者节奏，适合进阶挑战",
+}
 
 DEFAULT_MOOD_PHRASES = {
     "angry": "No Chinese! Try EN",
@@ -124,6 +140,7 @@ class MokuState:
         initial_mood: str = "happy",
         initial_phrase: str | None = None,
         server_client: Any | None = None,
+        initial_volume: int | None = None,
     ) -> None:
         default_dir = os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_english")
         self.data_dir = Path(data_dir) if data_dir is not None else Path(default_dir)
@@ -160,8 +177,18 @@ class MokuState:
         self._fps = 0.0
         self._topic = DEFAULT_TOPIC
         self._server_synced = False
+        self._volume = 76
+        self._last_nonzero_volume = 76
+        self._speed = "normal"
+        self._controls_open = False
+        self._speed_dirty_in_session = False
 
         self._load_persisted()
+        if initial_volume is not None:
+            v = max(0, min(100, int(initial_volume)))
+            self._volume = v
+            if v > 0:
+                self._last_nonzero_volume = v
 
     def _build_cards_locked(self) -> list[dict[str, Any]]:
         cards: list[dict[str, Any]] = []
@@ -204,6 +231,17 @@ class MokuState:
         topic = raw.get("topic")
         if isinstance(topic, str) and topic.strip():
             self._topic = normalize_phrase(topic, max_len=120)
+        if "volume" in raw:
+            try:
+                v = max(0, min(100, int(raw["volume"])))
+                self._volume = v
+                if v > 0:
+                    self._last_nonzero_volume = v
+            except (TypeError, ValueError):
+                pass
+        spd = str(raw.get("speed") or "").strip().lower()
+        if spd in VALID_SPEEDS:
+            self._speed = spd
 
     def _save_persisted_locked(self) -> None:
         payload = {
@@ -214,6 +252,8 @@ class MokuState:
             "tips_count": self._tips_count,
             "sessions_count": self._sessions_count,
             "topic": self._topic,
+            "volume": self._volume,
+            "speed": self._speed,
             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         }
         try:
@@ -286,6 +326,7 @@ class MokuState:
             self._session_mode = sm
             self._session_phase = "connecting"
             self._session_started_at = time.monotonic()
+            self._speed_dirty_in_session = False
             self._mood = "sleepy"
             self._phrase = f"Waking up... ({label})"
             self._mood_revert_at = None
@@ -313,6 +354,7 @@ class MokuState:
             self._session_mode = ""
             self._session_phase = ""
             self._session_started_at = 0.0
+            self._speed_dirty_in_session = False
             if error:
                 self._mood = "cry"
                 self._phrase = normalize_phrase(error, max_len=36)
@@ -382,6 +424,54 @@ class MokuState:
         with self._lock:
             self._mode = key
             return {"ok": True, "mode": self._mode}
+
+    def set_volume(self, volume: int) -> dict[str, Any]:
+        v = max(0, min(100, int(volume)))
+        with self._lock:
+            self._volume = v
+            if v > 0:
+                self._last_nonzero_volume = v
+            self._save_persisted_locked()
+            return {"ok": True, "volume": self._volume}
+
+    def step_volume(self, delta: int) -> dict[str, Any]:
+        with self._lock:
+            return self.set_volume(self._volume + int(delta))
+
+    def toggle_mute(self) -> dict[str, Any]:
+        with self._lock:
+            if self._volume > 0:
+                self._last_nonzero_volume = self._volume
+                return self.set_volume(0)
+            target = self._last_nonzero_volume if self._last_nonzero_volume > 0 else 60
+            return self.set_volume(target)
+
+    def set_speed(self, speed: str) -> dict[str, Any]:
+        key = str(speed or "").strip().lower()
+        if key not in VALID_SPEEDS:
+            raise ValueError(f"Unsupported speed: {speed!r}")
+        with self._lock:
+            changed = key != self._speed
+            self._speed = key
+            if changed and self._mode == "session":
+                self._speed_dirty_in_session = True
+            self._save_persisted_locked()
+            return {
+                "ok": True,
+                "speed": self._speed,
+                "speed_label": SPEED_LABELS[self._speed],
+                "speed_dirty_in_session": self._speed_dirty_in_session,
+            }
+
+    def open_controls(self) -> dict[str, Any]:
+        with self._lock:
+            self._controls_open = True
+            return {"ok": True, "controls_open": True}
+
+    def close_controls(self) -> dict[str, Any]:
+        with self._lock:
+            self._controls_open = False
+            return {"ok": True, "controls_open": False}
 
     def cycle_mood(self) -> dict[str, Any]:
         with self._lock:
@@ -457,6 +547,7 @@ class MokuState:
                     "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=120),
                     "streak_days": int(remote.get("streak_days") or self._streak_days),
                     "pending_cards": int(remote.get("pending_cards") or 0),
+                    "speaking_speed": self._speed,
                     "review_cards": list(remote.get("review_cards") or [])[:2],
                 }
         with self._lock:
@@ -474,6 +565,7 @@ class MokuState:
                 "topic": self._topic,
                 "streak_days": self._streak_days,
                 "pending_cards": len(unmastered),
+                "speaking_speed": self._speed,
                 "review_cards": review,
             }
 
@@ -622,4 +714,9 @@ class MokuState:
                 "topic": self._topic,
                 "server_synced": self._server_synced,
                 "server_url": srv_url,
+                "volume": self._volume,
+                "speed": self._speed,
+                "speed_label": SPEED_LABELS.get(self._speed, "正常"),
+                "controls_open": self._controls_open,
+                "speed_dirty_in_session": self._speed_dirty_in_session,
             }

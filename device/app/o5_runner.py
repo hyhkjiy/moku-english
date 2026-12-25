@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -25,6 +26,57 @@ READY_MARKERS = (
 )
 
 
+SPEED_DIRECTIVES = {
+    "slow": "Speaking pace: SLOW (0.8x). Speak slowly, clearly, and distinctly with brief pauses between phrases, using simple everyday words.",
+    "normal": "Speaking pace: NORMAL (1.0x). Speak at a natural, relaxed everyday conversational pace.",
+    "fast": "Speaking pace: FAST (1.2x). Speak briskly and naturally like a native friend in casual conversation.",
+}
+_PACE_BLOCK_RE = re.compile(r"\n*\[SPEAKING_PACE\].*?\[/SPEAKING_PACE\]\s*", re.DOTALL)
+_AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
+
+
+def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
+    """Replace or append the idempotent [SPEAKING_PACE] directive block."""
+    key = str(speed or "normal").strip().lower()
+    if key not in SPEED_DIRECTIVES:
+        key = "normal"
+    cleaned = _PACE_BLOCK_RE.sub("", str(prompt or "")).strip()
+    block = f"[SPEAKING_PACE]\n{SPEED_DIRECTIVES[key]}\n[/SPEAKING_PACE]"
+    return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def write_system_volume(volume: int, configs_path: Path = Path("/boot/configs")) -> bool:
+    """Update maix_audio_output_volume and maix_volume_speaker_volume in /boot/configs."""
+    vol = max(0, min(100, int(volume)))
+    try:
+        if not configs_path.is_file():
+            return False
+        raw = configs_path.read_text(encoding="utf-8", errors="ignore")
+        lines = raw.splitlines()
+        found_out = False
+        found_spk = False
+        new_lines: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("maix_audio_output_volume="):
+                new_lines.append(f"maix_audio_output_volume={vol}")
+                found_out = True
+            elif stripped.startswith("maix_volume_speaker_volume="):
+                new_lines.append(f"maix_volume_speaker_volume={vol}")
+                found_spk = True
+            else:
+                new_lines.append(line)
+        if not found_out:
+            new_lines.append(f"maix_audio_output_volume={vol}")
+        if not found_spk:
+            new_lines.append(f"maix_volume_speaker_volume={vol}")
+        content = "\n".join(new_lines) + "\n"
+        tmp = configs_path.with_name(f".{configs_path.name}.moku.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, configs_path)
+        return True
+    except OSError:
+        return False
 def read_system_volume(configs_path: Path = Path("/boot/configs"), fallback: int = 65) -> int:
     """Read MaixCAM2 system speaker volume (0..100) from /boot/configs."""
     try:
@@ -93,6 +145,7 @@ class O5Runner:
         almost_ready_s: float = 6.0,
         follow_system_volume: bool = True,
         system_configs_path: Path | None = None,
+        enable_alsa_live: bool | None = None,
     ) -> None:
         self.state = state
         self.default_config = Path(default_config or "/root/.config/moku_english/o5_moku_config.json")
@@ -102,6 +155,11 @@ class O5Runner:
         self.almost_ready_s = float(almost_ready_s)
         self.follow_system_volume = bool(follow_system_volume)
         self.system_configs_path = Path(system_configs_path or "/boot/configs")
+        self.enable_alsa_live = (sys.platform == "linux") if enable_alsa_live is None else bool(enable_alsa_live)
+
+        self._alsa_base_gain = 15
+        self._alsa_modified = False
+        self._session_start_volume = 76
 
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
@@ -128,17 +186,30 @@ class O5Runner:
                 "system_volume": read_system_volume(self.system_configs_path, fallback=65),
             }
 
-    def _sync_config_volume(self, cfg_path: Path) -> int | None:
+    def _sync_config_volume(self, cfg_path: Path, explicit_volume: int | None = None, speed: str | None = None) -> int | None:
         if not cfg_path.is_file():
             return None
         try:
-            sys_vol = read_system_volume(self.system_configs_path, fallback=65)
+            sys_vol = (
+                max(0, min(100, int(explicit_volume)))
+                if explicit_volume is not None
+                else read_system_volume(self.system_configs_path, fallback=65)
+            )
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return None
+            changed = False
             audio_sec = data.setdefault("audio", {})
             if audio_sec.get("outputVolume") != sys_vol:
                 audio_sec["outputVolume"] = sys_vol
+                changed = True
+            if speed is not None:
+                fg_sec = data.setdefault("foreground", {})
+                updated_prompt = apply_speed_to_prompt(fg_sec.get("taskPrompt", ""), speed)
+                if fg_sec.get("taskPrompt") != updated_prompt:
+                    fg_sec["taskPrompt"] = updated_prompt
+                    changed = True
+            if changed:
                 tmp = cfg_path.with_name(cfg_path.name + ".tmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.chmod(tmp, 0o600)
@@ -146,6 +217,83 @@ class O5Runner:
             return sys_vol
         except Exception:
             return None
+
+    def _capture_alsa_baseline(self) -> None:
+        self._alsa_modified = False
+        self._session_start_volume = int(self.state.snapshot().get("volume", 76))
+        if not self.enable_alsa_live:
+            return
+        try:
+            out = subprocess.check_output(
+                ["amixer", "cget", "name=TX LEFT DIG GAIN"],
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).decode("utf-8", errors="ignore")
+            match = _AMIXER_VAL_RE.search(out)
+            if match:
+                self._alsa_base_gain = max(0, min(120, int(match.group(1))))
+        except Exception:
+            pass
+
+    def _restore_alsa_baseline(self) -> None:
+        if not self.enable_alsa_live or not self._alsa_modified:
+            return
+        self._alsa_modified = False
+        try:
+            subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
+            for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
+                subprocess.run(
+                    ["amixer", "-q", "cset", f"name={ctrl}", str(self._alsa_base_gain)],
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+        except Exception:
+            pass
+
+    def apply_live_volume(self, volume: int) -> None:
+        vol = max(0, min(100, int(volume)))
+        write_system_volume(vol, self.system_configs_path)
+        self._sync_config_volume(self.default_config, explicit_volume=vol)
+        if self.is_running() and self.enable_alsa_live:
+            try:
+                if vol <= 0:
+                    subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "on"], stderr=subprocess.DEVNULL, timeout=2)
+                else:
+                    target_gain = max(0, min(38, self._alsa_base_gain + round((vol - self._session_start_volume) * 0.4)))
+                    subprocess.run(["amixer", "-q", "cset", "name=DAC MUTE", "off"], stderr=subprocess.DEVNULL, timeout=2)
+                    for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
+                        subprocess.run(
+                            ["amixer", "-q", "cset", f"name={ctrl}", str(target_gain)],
+                            stderr=subprocess.DEVNULL,
+                            timeout=2,
+                        )
+                self._alsa_modified = True
+            except Exception:
+                pass
+
+    def apply_speed(self, speed: str) -> None:
+        if not self.default_config.is_file():
+            return
+        try:
+            data = json.loads(self.default_config.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            fg_sec = data.setdefault("foreground", {})
+            updated = apply_speed_to_prompt(fg_sec.get("taskPrompt", ""), speed)
+            if fg_sec.get("taskPrompt") != updated:
+                fg_sec["taskPrompt"] = updated
+                tmp = self.default_config.with_name(self.default_config.name + ".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.default_config)
+        except Exception:
+            pass
+
+    def restart_current_session(self) -> dict[str, Any]:
+        with self._lock:
+            mode = self._active_mode or self.state.snapshot().get("session_mode") or "audio"
+        self.stop()
+        return self.start(mode=mode)
 
     def _read_combined_tail(self, log_path: Path, stderr_path: Path, max_bytes: int = 65536) -> str:
         parts: list[str] = []
@@ -215,7 +363,11 @@ class O5Runner:
         stderr_log = log.with_name("o5_stderr.log")
 
         if config_path is None and self.follow_system_volume and cfg.is_file():
-            self._sync_config_volume(cfg)
+            live_vol = read_system_volume(self.system_configs_path, fallback=int(self.state.snapshot().get("volume", 65)))
+            self.state.set_volume(live_vol)
+            cur_speed = str(self.state.snapshot().get("speed") or "normal")
+            self._sync_config_volume(cfg, explicit_volume=live_vol, speed=cur_speed)
+            self._capture_alsa_baseline()
 
         if self._command_override is not None:
             cmd = [*self._command_override, "--headless", "--mode", clean_mode, "--config", str(cfg), "--log-file", str(log)]
@@ -320,6 +472,7 @@ class O5Runner:
         if watcher is not None:
             watcher.join(timeout=1.5)
         self._close_stderr()
+        self._restore_alsa_baseline()
         if was_running or self.state.snapshot().get("mode") == "session":
             self.state.exit_session()
         return {"ok": True, "stopped": was_running}

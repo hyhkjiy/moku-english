@@ -112,6 +112,9 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                         "session_phase": snap["session_phase"],
                         "o5_running": o5_running,
                         "system_volume": sys_vol,
+                        "volume": snap["volume"],
+                        "speed": snap["speed"],
+                        "controls_open": snap["controls_open"],
                         "fps": snap["fps"],
                         "streak_days": snap["streak_days"],
                         "uptime_s": snap["uptime_s"],
@@ -215,6 +218,34 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool):
                     self._send_json(200, state.master_current_flashcard())
                 elif action == "cycle_mood":
                     self._send_json(200, state.cycle_mood())
+                elif action == "open_controls":
+                    self._send_json(200, state.open_controls())
+                elif action == "close_controls":
+                    self._send_json(200, state.close_controls())
+                elif action == "set_volume":
+                    try:
+                        vol = int(args.get("volume"))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "volume must be an integer 0-100"})
+                        return
+                    res = state.set_volume(vol)
+                    if o5_runner is not None and hasattr(o5_runner, "apply_live_volume"):
+                        o5_runner.apply_live_volume(res["volume"])
+                    self._send_json(200, res)
+                elif action == "set_speed":
+                    try:
+                        res = state.set_speed(str(args.get("speed") or ""))
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    if o5_runner is not None and hasattr(o5_runner, "apply_speed"):
+                        o5_runner.apply_speed(res["speed"])
+                    self._send_json(200, res)
+                elif action == "restart_session":
+                    if o5_runner is None:
+                        self._send_json(503, {"ok": False, "error": "O5 runner unavailable"})
+                        return
+                    self._send_json(200, o5_runner.restart_current_session())
                 elif action == "sync_server":
                     ok = state.sync_from_server()
                     self._send_json(200, {"ok": ok, "server_synced": ok})

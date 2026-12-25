@@ -19,8 +19,8 @@ for p in (APP_DIR, HARNESS_DIR, SERVER_DIR):
         sys.path.insert(0, str(p))
 
 from app import MokuServer
-from apply_config import build_config, read_system_volume as apply_read_sys_vol
-from o5_runner import O5Runner, find_o5_harness_dir, read_system_volume as runner_read_sys_vol
+from apply_config import apply_speed_to_prompt as apply_cfg_speed, build_config, read_system_volume as apply_read_sys_vol
+from o5_runner import O5Runner, apply_speed_to_prompt as runner_cfg_speed, find_o5_harness_dir, read_system_volume as runner_read_sys_vol, write_system_volume
 from server_client import DeviceServerClient
 from state import MokuState
 
@@ -132,6 +132,29 @@ class TestO5Runner(unittest.TestCase):
             self.assertEqual(apply_read_sys_vol(cfg3), 100)
 
             self.assertEqual(apply_read_sys_vol(root / "missing", fallback=65), 65)
+
+    def test_write_system_volume_and_idempotent_speed_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "configs"
+            cfg.write_text(
+                "maix_language_locale=zh\n"
+                "maix_audio_output_volume=76\n"
+                "maix_volume_speaker_volume=77\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(write_system_volume(50, cfg))
+            txt = cfg.read_text(encoding="utf-8")
+            self.assertIn("maix_language_locale=zh", txt)
+            self.assertIn("maix_audio_output_volume=50", txt)
+            self.assertIn("maix_volume_speaker_volume=50", txt)
+
+        p1 = apply_cfg_speed("You are Moku.", "slow")
+        self.assertIn("SLOW (0.8x)", p1)
+        p2 = runner_cfg_speed(p1, "fast")
+        self.assertEqual(p2.count("[SPEAKING_PACE]"), 1)
+        self.assertNotIn("SLOW (0.8x)", p2)
+        self.assertIn("FAST (1.2x)", p2)
 
     def test_start_syncs_default_config_volume_but_preserves_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
