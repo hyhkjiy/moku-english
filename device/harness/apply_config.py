@@ -22,9 +22,37 @@ DEFAULT_TOOLS = SCRIPT_DIR / "tools.template.json"
 DEFAULT_SYSTEM_CONFIGS = Path("/boot/configs")
 DEFAULT_VOLUME_SCALE = 0.3
 MIN_O5_OUTPUT_VOLUME = 10
-MAX_O5_OUTPUT_VOLUME = 20
+MAX_O5_OUTPUT_VOLUME = 36
 DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
 DEFAULT_GATE_TAIL_MS = 350
+
+
+def compute_aec_profile(ui_volume: int) -> dict[str, Any]:
+    """Scale software AEC gating/ducking and live mic trim with UI volume (0-100)."""
+    v = max(0, min(100, int(ui_volume)))
+    if v == 0:
+        return {
+            "mic_duck_while_playing": DEFAULT_MIC_DUCK_WHILE_PLAYING,
+            "gate_tail_ms": DEFAULT_GATE_TAIL_MS,
+            "rx_dig_trim_steps": 0,
+        }
+    if v <= 40:
+        mic_duck = 0.45
+        gate_tail_ms = 300
+    elif v <= 70:
+        t = (v - 40) / 30.0
+        mic_duck = round(0.45 - t * 0.15, 2)
+        gate_tail_ms = int(round(300 + t * 100))
+    else:
+        t = (v - 70) / 30.0
+        mic_duck = round(0.30 - t * 0.15, 2)
+        gate_tail_ms = int(round(400 + t * 150))
+    rx_dig_trim_steps = 0 if v <= 60 else int(round(((v - 60) / 40.0) * 10))
+    return {
+        "mic_duck_while_playing": mic_duck,
+        "gate_tail_ms": gate_tail_ms,
+        "rx_dig_trim_steps": rx_dig_trim_steps,
+    }
 
 SPEED_DIRECTIVES = {
     "slow": "Speaking pace: SLOW (0.8x). Speak slowly, clearly, and distinctly with brief pauses between phrases, using simple everyday words.",
@@ -243,13 +271,16 @@ def main() -> int:
         sys_vol = read_system_volume()
         vol_scale = read_system_volume_scale()
         resolved_volume = map_ui_volume_to_o5(sys_vol, scale=vol_scale)
+        aec_ui_vol = sys_vol
     else:
         try:
             resolved_volume = max(0, min(100, int(vol_arg)))
         except ValueError:
             print(f"[ERROR] Invalid --volume value: {args.volume!r} (use 'auto' or 0-100)", file=sys.stderr)
             return 1
+        aec_ui_vol = 0 if resolved_volume == 0 else min(100, int(round(resolved_volume / DEFAULT_VOLUME_SCALE)))
 
+    aec = compute_aec_profile(aec_ui_vol)
     feeder_arg = str(args.camera_feeder or "").strip()
     resolved_feeder = feeder_arg if (feeder_arg and Path(feeder_arg).is_file()) else ""
 
@@ -265,6 +296,8 @@ def main() -> int:
         speed=args.speed,
         bridge_url=args.bridge_url,
         log_file=args.log_file,
+        mic_duck_while_playing=aec["mic_duck_while_playing"],
+        gate_tail_ms=aec["gate_tail_ms"],
         camera_feeder_path=resolved_feeder,
     )
 

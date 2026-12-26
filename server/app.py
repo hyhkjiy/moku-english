@@ -287,7 +287,28 @@ def _make_handler(
                 mid = path[len("/api/flashcards/") : -len("/master")]
                 card_id = unquote(mid).strip("/")
                 mastered = bool(body.get("mastered", True))
-                updated = store.set_flashcard_mastered(card_id, mastered=mastered)
+                srs = bool(body.get("srs", False))
+                raw_stage = body.get("review_stage")
+                review_stage = int(raw_stage) if raw_stage is not None else None
+                next_review_at = str(body.get("next_review_at")) if "next_review_at" in body and body.get("next_review_at") is not None else None
+                updated = store.set_flashcard_mastered(
+                    card_id,
+                    mastered=mastered,
+                    srs=srs,
+                    review_stage=review_stage,
+                    next_review_at=next_review_at,
+                )
+                if updated is None:
+                    self._send_json(404, {"ok": False, "error": f"Flashcard not found: {card_id}"})
+                    return
+                self._send_json(200, {"ok": True, "flashcard": updated})
+                return
+
+            if path.startswith("/api/flashcards/") and path.endswith("/archive"):
+                mid = path[len("/api/flashcards/") : -len("/archive")]
+                card_id = unquote(mid).strip("/")
+                archived = bool(body.get("archived", True))
+                updated = store.set_flashcard_archived(card_id, archived=archived)
                 if updated is None:
                     self._send_json(404, {"ok": False, "error": f"Flashcard not found: {card_id}"})
                     return
@@ -402,9 +423,11 @@ def _make_handler(
                         except ValueError:
                             continue
                 try:
+                    raw_metrics = body.get("metrics") if isinstance(body.get("metrics"), dict) else None
                     session = store.finish_session(
                         str(body.get("summary") or ""),
                         str(body.get("mode") or "audio"),
+                        metrics=raw_metrics,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

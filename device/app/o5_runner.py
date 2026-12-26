@@ -43,11 +43,13 @@ _CAMERA_MODE_RE = re.compile(r"\n*\[CAMERA_SNAPSHOT_MODE\].*?\[/CAMERA_SNAPSHOT_
 _AMIXER_VAL_RE = re.compile(r":\s*values=(\d+)")
 DEFAULT_VOLUME_SCALE = 0.3
 MIN_O5_OUTPUT_VOLUME = 10
-MAX_O5_OUTPUT_VOLUME = 20
+MAX_O5_OUTPUT_VOLUME = 36
 DEFAULT_MIC_DUCK_WHILE_PLAYING = 0.35
 DEFAULT_GATE_TAIL_MS = 350
 DEFAULT_ALSA_MAX_ANA_GAIN = 49
-DEFAULT_ALSA_MAX_GAIN = 15
+DEFAULT_ALSA_MAX_GAIN = 40
+DEFAULT_ALSA_BASE_RX_DIG_GAIN = 15
+MAX_ALSA_DIG_GAIN_CEILING = 60
 _HWREF_DB_RE = re.compile(r"mic=(-?\d+(?:\.\d+)?)\s+out=(-?\d+(?:\.\d+)?)\s+dbfs", re.IGNORECASE)
 _REF_ACTIVE_RE = re.compile(r"ref_active=(\d+)%", re.IGNORECASE)
 _DOWN_KB_RE = re.compile(r"下行\s*(\d+(?:\.\d+)?)\s*kb/s", re.IGNORECASE)
@@ -64,19 +66,50 @@ def apply_speed_to_prompt(prompt: str, speed: str = "normal") -> str:
     return f"{cleaned}\n\n{block}" if cleaned else block
 
 
+def compute_aec_profile(ui_volume: int) -> dict[str, Any]:
+    """Scale software AEC gating/ducking and live mic trim with UI volume (0-100)."""
+    v = max(0, min(100, int(ui_volume)))
+    if v == 0:
+        return {
+            "mic_duck_while_playing": DEFAULT_MIC_DUCK_WHILE_PLAYING,
+            "gate_tail_ms": DEFAULT_GATE_TAIL_MS,
+            "rx_dig_trim_steps": 0,
+        }
+    if v <= 40:
+        mic_duck = 0.45
+        gate_tail_ms = 300
+    elif v <= 70:
+        t = (v - 40) / 30.0
+        mic_duck = round(0.45 - t * 0.15, 2)
+        gate_tail_ms = int(round(300 + t * 100))
+    else:
+        t = (v - 70) / 30.0
+        mic_duck = round(0.30 - t * 0.15, 2)
+        gate_tail_ms = int(round(400 + t * 150))
+    rx_dig_trim_steps = 0 if v <= 60 else int(round(((v - 60) / 40.0) * 10))
+    return {
+        "mic_duck_while_playing": mic_duck,
+        "gate_tail_ms": gate_tail_ms,
+        "rx_dig_trim_steps": rx_dig_trim_steps,
+    }
+
+
 def map_ui_volume_to_alsa(
     ui_volume: int,
     max_dig_gain: int = DEFAULT_ALSA_MAX_GAIN,
     max_ana_gain: int = DEFAULT_ALSA_MAX_ANA_GAIN,
+    base_rx_dig_gain: int = DEFAULT_ALSA_BASE_RX_DIG_GAIN,
 ) -> dict[str, Any]:
     """Map UI volume (0-100) into MaixCAM2 ALSA DAC mute + analog/digital gains.
 
     Analog gain spans -18 dB .. 0 dB (0..49, 0.37 dB/step).
-    Digital gain spans 0 dB .. +7.5 dB (0..max_dig_gain, 0.50 dB/step).
+    Digital gain spans 0 dB .. +20.0 dB (0..max_dig_gain, 0.50 dB/step).
+    RX digital gain trims down slightly at high volumes to assist AEC.
     """
     v = max(0, min(100, int(ui_volume)))
+    base_rx = max(0, min(120, int(base_rx_dig_gain)))
     if v == 0:
-        return {"mute": True, "ana_gain": 0, "dig_gain": 0}
+        return {"mute": True, "ana_gain": 0, "dig_gain": 0, "rx_dig_gain": base_rx}
     max_dig = max(0, int(max_dig_gain))
     max_ana = max(0, int(max_ana_gain))
     frac = (v - 1) / 99.0
@@ -87,7 +120,9 @@ def map_ui_volume_to_alsa(
     else:
         ana_gain = max_ana
         dig_gain = max(0, min(max_dig, int(round(target_db / 0.5))))
-    return {"mute": False, "ana_gain": ana_gain, "dig_gain": dig_gain}
+    aec = compute_aec_profile(v)
+    rx_dig_gain = max(0, base_rx - int(aec["rx_dig_trim_steps"]))
+    return {"mute": False, "ana_gain": ana_gain, "dig_gain": dig_gain, "rx_dig_gain": rx_dig_gain}
 
 
 def apply_card_practice_to_prompt(prompt: str, practice_card: dict[str, Any] | None = None) -> str:
@@ -309,6 +344,7 @@ class O5Runner:
         command_override: list[str] | None = None,
         camera_preview_cmd_override: list[str] | None = None,
         almost_ready_s: float = 6.0,
+        connect_timeout_s: float = 35.0,
         follow_system_volume: bool = True,
         system_configs_path: Path | None = None,
         enable_alsa_live: bool | None = None,
@@ -321,6 +357,7 @@ class O5Runner:
         self._command_override = command_override
         self._camera_preview_cmd_override = camera_preview_cmd_override
         self.almost_ready_s = float(almost_ready_s)
+        self.connect_timeout_s = max(0.5, float(connect_timeout_s))
         self.follow_system_volume = bool(follow_system_volume)
         self.system_configs_path = Path(system_configs_path or "/boot/configs")
         self.enable_alsa_live = (sys.platform == "linux") if enable_alsa_live is None else bool(enable_alsa_live)
@@ -329,6 +366,7 @@ class O5Runner:
         self._alsa_base_gain = DEFAULT_ALSA_MAX_GAIN
         self._alsa_orig_ana_gain = DEFAULT_ALSA_MAX_ANA_GAIN
         self._alsa_orig_dig_gain = DEFAULT_ALSA_MAX_GAIN
+        self._alsa_orig_rx_dig_gain = DEFAULT_ALSA_BASE_RX_DIG_GAIN
         self._alsa_max_dig_gain = DEFAULT_ALSA_MAX_GAIN
         self._alsa_modified = False
         self._alsa_session_active = False
@@ -366,6 +404,7 @@ class O5Runner:
                 "log_file": str(self._active_log),
                 "system_volume": sys_vol,
                 "o5_output_volume": map_ui_volume_to_o5(sys_vol, scale=vol_scale),
+                "aec_profile": compute_aec_profile(sys_vol),
             }
 
     def _close_cam_log(self) -> None:
@@ -495,16 +534,21 @@ class O5Runner:
 
             o5_vol: int | None = None
             if o5_output_override is not None or explicit_volume is not None or self.follow_system_volume:
+                if explicit_volume is not None:
+                    ui_vol = max(0, min(100, int(explicit_volume)))
+                elif self.follow_system_volume:
+                    ui_vol = read_system_volume(
+                        self.system_configs_path,
+                        fallback=int(self.state.snapshot().get("volume", 65)),
+                    )
+                else:
+                    ui_vol = max(0, min(100, int(self.state.snapshot().get("volume", 76))))
                 if o5_output_override is not None:
                     o5_vol = max(0, min(100, int(o5_output_override)))
                 else:
-                    ui_vol = (
-                        max(0, min(100, int(explicit_volume)))
-                        if explicit_volume is not None
-                        else read_system_volume(self.system_configs_path, fallback=65)
-                    )
                     vol_scale = read_system_volume_scale(self.system_configs_path)
                     o5_vol = map_ui_volume_to_o5(ui_vol, scale=vol_scale)
+                aec = compute_aec_profile(ui_vol)
                 audio_sec = data.setdefault("audio", {})
                 if audio_sec.get("outputVolume") != o5_vol:
                     audio_sec["outputVolume"] = o5_vol
@@ -512,9 +556,9 @@ class O5Runner:
                 for k, v in (
                     ("echoCancel", True),
                     ("micGateWhilePlaying", True),
-                    ("gateTailMs", DEFAULT_GATE_TAIL_MS),
+                    ("gateTailMs", aec["gate_tail_ms"]),
                     ("residualEchoGuard", True),
-                    ("micDuckWhilePlaying", DEFAULT_MIC_DUCK_WHILE_PLAYING),
+                    ("micDuckWhilePlaying", aec["mic_duck_while_playing"]),
                     ("echoTrace", True),
                 ):
                     if audio_sec.get(k) != v:
@@ -556,6 +600,7 @@ class O5Runner:
         self._session_start_volume = int(self.state.snapshot().get("volume", 76))
         self._alsa_orig_ana_gain = DEFAULT_ALSA_MAX_ANA_GAIN
         self._alsa_orig_dig_gain = DEFAULT_ALSA_MAX_GAIN
+        self._alsa_orig_rx_dig_gain = DEFAULT_ALSA_BASE_RX_DIG_GAIN
         self._alsa_max_dig_gain = DEFAULT_ALSA_MAX_GAIN
         if not self.enable_alsa_live:
             return
@@ -565,7 +610,10 @@ class O5Runner:
             if match_dig:
                 measured_dig = max(0, min(120, int(match_dig.group(1))))
                 self._alsa_orig_dig_gain = measured_dig
-                self._alsa_max_dig_gain = min(DEFAULT_ALSA_MAX_GAIN, measured_dig) if measured_dig > 0 else DEFAULT_ALSA_MAX_GAIN
+                self._alsa_max_dig_gain = max(
+                    DEFAULT_ALSA_MAX_GAIN,
+                    min(MAX_ALSA_DIG_GAIN_CEILING, measured_dig),
+                )
                 self._alsa_base_gain = self._alsa_max_dig_gain
         except Exception:
             pass
@@ -576,11 +624,22 @@ class O5Runner:
                 self._alsa_orig_ana_gain = max(0, min(DEFAULT_ALSA_MAX_ANA_GAIN, int(match_ana.group(1))))
         except Exception:
             pass
+        try:
+            out_rx = self._run_amixer(["cget", "name=RX LEFT DIG GAIN"], capture=True)
+            match_rx = _AMIXER_VAL_RE.search(out_rx)
+            if match_rx:
+                self._alsa_orig_rx_dig_gain = max(0, min(120, int(match_rx.group(1))))
+        except Exception:
+            pass
 
     def _apply_alsa_volume(self, volume: int) -> None:
         if not self.enable_alsa_live:
             return
-        cfg = map_ui_volume_to_alsa(volume, max_dig_gain=self._alsa_max_dig_gain)
+        cfg = map_ui_volume_to_alsa(
+            volume,
+            max_dig_gain=self._alsa_max_dig_gain,
+            base_rx_dig_gain=self._alsa_orig_rx_dig_gain,
+        )
         try:
             if cfg["mute"]:
                 self._run_amixer(["-q", "cset", "name=DAC MUTE", "on"])
@@ -588,11 +647,15 @@ class O5Runner:
                     self._run_amixer(["-q", "cset", f"name={ctrl}", "0"])
                 for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
                     self._run_amixer(["-q", "cset", f"name={ctrl}", "0"])
+                for ctrl in ("RX LEFT DIG GAIN", "RX RIGHT DIG GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["rx_dig_gain"])])
             else:
                 for ctrl in ("TX LEFT ANA GAIN", "TX RIGHT ANA GAIN"):
                     self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["ana_gain"])])
                 for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
                     self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["dig_gain"])])
+                for ctrl in ("RX LEFT DIG GAIN", "RX RIGHT DIG GAIN"):
+                    self._run_amixer(["-q", "cset", f"name={ctrl}", str(cfg["rx_dig_gain"])])
                 self._run_amixer(["-q", "cset", "name=DAC MUTE", "off"])
             self._alsa_modified = True
         except Exception:
@@ -606,9 +669,11 @@ class O5Runner:
             self._run_amixer(["-q", "cset", "name=DAC MUTE", "off"])
             for ctrl in ("TX LEFT ANA GAIN", "TX RIGHT ANA GAIN"):
                 self._run_amixer(["-q", "cset", f"name={ctrl}", str(self._alsa_orig_ana_gain)])
-            restore_dig = min(DEFAULT_ALSA_MAX_GAIN, self._alsa_orig_dig_gain)
+            restore_dig = min(MAX_ALSA_DIG_GAIN_CEILING, self._alsa_orig_dig_gain)
             for ctrl in ("TX LEFT DIG GAIN", "TX RIGHT DIG GAIN"):
                 self._run_amixer(["-q", "cset", f"name={ctrl}", str(restore_dig)])
+            for ctrl in ("RX LEFT DIG GAIN", "RX RIGHT DIG GAIN"):
+                self._run_amixer(["-q", "cset", f"name={ctrl}", str(self._alsa_orig_rx_dig_gain)])
         except Exception:
             pass
 
@@ -731,6 +796,7 @@ class O5Runner:
                 if not self._stop_event.is_set():
                     rc = proc.returncode
                     self._stop_camera_preview()
+                    self._close_stderr()
                     self.state.flush_session_log(self._active_mode or "audio")
                     self.state.set_speaking(False)
                     self.state.set_voice_level(0.0)
@@ -773,6 +839,36 @@ class O5Runner:
                     marked_active = True
                     if self._alsa_session_active:
                         self._apply_alsa_volume(int(self.state.snapshot().get("volume", 76)))
+                elif (now_mono - started_at) >= self.connect_timeout_s:
+                    # Guard against hung TLS / network stall during connecting phase
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                    self._stop_camera_preview()
+                    self._close_stderr()
+                    if self.vision_service is not None and hasattr(self.vision_service, "cleanup_files"):
+                        self.vision_service.cleanup_files()
+                    self._restore_alsa_baseline()
+                    self._alsa_session_active = False
+                    self.state.flush_session_log(self._active_mode or "audio")
+                    self.state.set_speaking(False)
+                    self.state.set_voice_level(0.0)
+                    self.state.exit_session(error="连接超时，请检查网络或重试")
+                    return
                 elif not switched_happy and (now_mono - started_at) >= self.almost_ready_s:
                     snap = self.state.snapshot()
                     if snap["mode"] == "session" and snap["session_phase"] == "connecting":
@@ -843,11 +939,11 @@ class O5Runner:
                         update_camera_mode=True,
                     )
             else:
+                live_vol = int(self.state.snapshot().get("volume", 76))
                 if self._alsa_session_active:
-                    live_vol = int(self.state.snapshot().get("volume", 76))
                     self._sync_config_volume(
                         cfg,
-                        explicit_volume=None,
+                        explicit_volume=live_vol,
                         speed=cur_speed,
                         practice_card=enriched_card,
                         update_practice_card=True,
@@ -860,7 +956,7 @@ class O5Runner:
                 else:
                     self._sync_config_volume(
                         cfg,
-                        explicit_volume=None,
+                        explicit_volume=live_vol,
                         speed=cur_speed,
                         practice_card=enriched_card,
                         update_practice_card=True,
@@ -996,7 +1092,10 @@ class O5Runner:
         self._alsa_session_active = False
         self.state.set_speaking(False)
         self.state.set_voice_level(0.0)
+        auto_finished = False
         if was_running or self.state.snapshot().get("mode") == "session":
+            if hasattr(self.state, "auto_finish_session_if_needed"):
+                auto_finished = bool(self.state.auto_finish_session_if_needed(prev_mode))
             self.state.flush_session_log(prev_mode)
             self.state.exit_session()
-        return {"ok": True, "stopped": was_running}
+        return {"ok": True, "stopped": was_running, "auto_finished": auto_finished}

@@ -262,6 +262,12 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                 focus = str(args.get("focus") or "")
                 session_mode = str(state.snapshot().get("session_mode") or "")
                 res = vision_service.look_at_camera(focus=focus, session_mode=session_mode)
+                state.record_vision_call(
+                    ok=bool(res.get("ok")),
+                    model=str(res.get("model") or ""),
+                    elapsed_ms=int(res.get("elapsed_ms") or 0),
+                    cached=bool(res.get("cached", False)),
+                )
                 if res.get("ok"):
                     state.record_camera_snap(
                         source="ai",
@@ -304,6 +310,25 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                     return
                 try:
                     res = state.save_vocab_card(term, meaning_zh, str(context or ""), kind=str(kind or "vocab"))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
+                    return
+                self._send_json(200, _maybe_attach_pace_update(res), is_tool=True)
+                return
+
+            if path == "/tools/archive_flashcard":
+                term = str(args.get("term") or "")
+                card_id = str(args.get("card_id") or "")
+                raw_action = str(args.get("action") or "archive").strip().lower()
+                if raw_action not in ("archive", "unarchive"):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Unsupported action: {raw_action!r}", "valid_actions": ["archive", "unarchive"]},
+                        is_tool=True,
+                    )
+                    return
+                try:
+                    res = state.archive_flashcard(term=term, card_id=card_id, archived=(raw_action == "archive"))
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)}, is_tool=True)
                     return
@@ -432,6 +457,26 @@ def _make_handler(state: MokuState, o5_runner: Any | None, quiet: bool, vision_s
                     self._send_json(200, {"ok": True, "card": card})
                 elif action == "master_card":
                     self._send_json(200, state.master_current_flashcard())
+                elif action == "archive_card":
+                    cid = str(args.get("card_id") or "")
+                    term = str(args.get("term") or "")
+                    if cid or term:
+                        try:
+                            res = state.archive_flashcard(term=term, card_id=cid, archived=True)
+                            self._send_json(200, res)
+                        except ValueError as exc:
+                            self._send_json(400, {"ok": False, "error": str(exc)})
+                    else:
+                        res = state.archive_current_flashcard()
+                        self._send_json(200 if res.get("ok") else 400, res)
+                elif action == "unarchive_card":
+                    cid = str(args.get("card_id") or "")
+                    term = str(args.get("term") or "")
+                    try:
+                        res = state.archive_flashcard(term=term, card_id=cid, archived=False)
+                        self._send_json(200, res)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
                 elif action == "cycle_mood":
                     self._send_json(200, state.cycle_mood())
                 elif action == "poke":

@@ -97,6 +97,22 @@ DEFAULT_TOPICS = (
 )
 DEFAULT_TOPIC = DEFAULT_TOPICS[0]
 OPENER_VIBES = ("curious_friend", "playful_tease", "quick_story", "hot_take", "mini_roleplay", "show_and_tell")
+SRS_INTERVALS_DAYS: tuple[int, ...] = (1, 3, 7)
+
+
+def compute_next_srs(current_stage: int, today: dt.date | None = None) -> tuple[int, str, int]:
+    """Advance lightweight 3-stage SRS (+1d -> +3d -> +7d -> graduated).
+
+    Returns (new_stage, next_review_at_iso_date, interval_days).
+    When graduated (new_stage > len(SRS_INTERVALS_DAYS)), next_review_at is "" and interval_days is 0.
+    """
+    st = max(0, int(current_stage or 0))
+    ref = today or dt.date.today()
+    if st < len(SRS_INTERVALS_DAYS):
+        interval = SRS_INTERVALS_DAYS[st]
+        next_date = (ref + dt.timedelta(days=interval)).isoformat()
+        return (st + 1, next_date, interval)
+    return (len(SRS_INTERVALS_DAYS) + 1, "", 0)
 
 DEFAULT_FLASHCARDS = (
     {
@@ -302,6 +318,12 @@ class MokuState:
         self._last_practice_at = ""
         self._custom_cards: list[dict[str, Any]] = []
         self._mastered_ids: set[str] = set()
+        self._archived_ids: set[str] = set()
+        self._srs_state: dict[str, dict[str, Any]] = {}
+        self._cards_version = 0
+        self._cached_all_cards: list[dict[str, Any]] | None = None
+        self._cached_cards_version = -1
+        self._cached_cards_date = ""
         self._card_index = 0
         self._tips_count = 0
         self._sessions_count = 0
@@ -340,6 +362,15 @@ class MokuState:
         self._active_session_turns: list[dict[str, Any]] = []
         self._active_session_cards = 0
         self._active_session_date = ""
+        self._session_moku_turns = 0
+        self._session_interrupted_turns = 0
+        self._session_vision_calls = 0
+        self._session_vision_ok = 0
+        self._session_vision_cache_hits = 0
+        self._session_vision_elapsed_ms_total = 0
+        self._session_vision_models: dict[str, int] = {}
+        self._session_finished = False
+        self._vision_busy_count = 0
 
         self._load_persisted()
         if initial_volume is not None:
@@ -348,9 +379,18 @@ class MokuState:
             if v > 0:
                 self._last_nonzero_volume = v
 
-    def _build_cards_locked(self) -> list[dict[str, Any]]:
+    def _build_all_cards_locked(self, today: dt.date | None = None) -> list[dict[str, Any]]:
+        today_str = (today or dt.date.today()).isoformat()
+        if (
+            self._cached_all_cards is not None
+            and self._cached_cards_version == self._cards_version
+            and self._cached_cards_date == today_str
+        ):
+            return self._cached_all_cards
+
         cards: list[dict[str, Any]] = []
         seen: set[str] = set()
+        grad_stage = len(SRS_INTERVALS_DAYS) + 1
         for raw in list(self._custom_cards) + list(DEFAULT_FLASHCARDS):
             cid = str(raw.get("id") or "")
             if not cid or cid in seen:
@@ -362,6 +402,24 @@ class MokuState:
             native = str(raw.get("native") or raw.get("term") or raw.get("native_way") or "")
             tip = str(raw.get("tip") or raw.get("meaning_zh") or raw.get("reason") or "")
             chinglish = str(raw.get("chinglish") or raw.get("context") or raw.get("user_said") or "")
+
+            srs_entry = self._srs_state.get(cid) or {}
+            review_stage = max(0, int(srs_entry.get("stage", raw.get("review_stage") or 0)))
+            next_review_at = str(srs_entry.get("next_review_at", raw.get("next_review_at") or "")).strip()
+            archived = cid in self._archived_ids
+            if archived:
+                is_due = False
+                eff_mastered = cid in self._mastered_ids or review_stage >= grad_stage
+            elif review_stage >= grad_stage or (cid in self._mastered_ids and not next_review_at):
+                is_due = False
+                eff_mastered = True
+            elif next_review_at:
+                is_due = today_str >= next_review_at
+                eff_mastered = not is_due
+            else:
+                is_due = True
+                eff_mastered = False
+
             cards.append(
                 {
                     "id": cid,
@@ -374,13 +432,26 @@ class MokuState:
                     "tip": tip,
                     "source_session": str(raw.get("source_session") or ""),
                     "created_at": str(raw.get("created_at") or ""),
-                    "mastered": cid in self._mastered_ids,
+                    "review_stage": review_stage,
+                    "next_review_at": next_review_at,
+                    "is_due": is_due,
+                    "mastered": eff_mastered,
+                    "archived": archived,
                 }
             )
-        # Prioritize unmastered non-seed cards first while preserving relative order
+        # Prioritize active due non-seed cards first while preserving relative order
         default_ids = {c["id"] for c in DEFAULT_FLASHCARDS}
-        cards.sort(key=lambda c: (1 if c["mastered"] else 0, 1 if c["id"] in default_ids else 0))
+        cards.sort(key=lambda c: (1 if c["archived"] else 0, 1 if c["mastered"] else 0, 1 if c["id"] in default_ids else 0))
+        self._cached_all_cards = cards
+        self._cached_cards_version = self._cards_version
+        self._cached_cards_date = today_str
         return cards
+
+    def _build_cards_locked(self, include_archived: bool = False, today: dt.date | None = None) -> list[dict[str, Any]]:
+        all_cards = self._build_all_cards_locked(today=today)
+        if include_archived:
+            return all_cards
+        return [c for c in all_cards if not c["archived"]]
 
     def _load_persisted(self) -> None:
         try:
@@ -398,6 +469,20 @@ class MokuState:
         mastered = raw.get("mastered_ids")
         if isinstance(mastered, list):
             self._mastered_ids = {str(x) for x in mastered if x}
+        archived = raw.get("archived_ids")
+        if isinstance(archived, list):
+            self._archived_ids = {str(x) for x in archived if x}
+        srs_raw = raw.get("srs_state")
+        if isinstance(srs_raw, dict):
+            cleaned_srs: dict[str, dict[str, Any]] = {}
+            for k, v in srs_raw.items():
+                if isinstance(v, dict) and str(k).strip():
+                    cleaned_srs[str(k)] = {
+                        "stage": max(0, int(v.get("stage") or 0)),
+                        "next_review_at": str(v.get("next_review_at") or "").strip()[:16],
+                    }
+            self._srs_state = cleaned_srs
+        self._cards_version += 1
         custom = raw.get("custom_cards")
         if isinstance(custom, list):
             self._custom_cards = [
@@ -428,6 +513,8 @@ class MokuState:
             "last_practice_date": self._last_practice_date,
             "last_practice_at": self._last_practice_at,
             "mastered_ids": sorted(self._mastered_ids),
+            "archived_ids": sorted(self._archived_ids),
+            "srs_state": self._srs_state,
             "custom_cards": self._custom_cards[:60],
             "tips_count": self._tips_count,
             "sessions_count": self._sessions_count,
@@ -471,6 +558,64 @@ class MokuState:
         except OSError:
             pass
 
+    def _reset_session_metrics_locked(self) -> None:
+        self._session_moku_turns = 0
+        self._session_interrupted_turns = 0
+        self._session_vision_calls = 0
+        self._session_vision_ok = 0
+        self._session_vision_cache_hits = 0
+        self._session_vision_elapsed_ms_total = 0
+        self._session_vision_models = {}
+        self._session_finished = False
+        self._vision_busy_count = 0
+
+    def set_vision_busy(self, active: bool) -> bool:
+        with self._lock:
+            if active:
+                self._vision_busy_count += 1
+            else:
+                self._vision_busy_count = max(0, self._vision_busy_count - 1)
+            return self._vision_busy_count > 0
+
+    def _build_session_metrics_locked(self) -> dict[str, Any]:
+        duration_s = round(max(0.0, time.monotonic() - self._session_started_at), 1) if self._session_started_at else 0.0
+        avg_ms = (
+            int(round(self._session_vision_elapsed_ms_total / self._session_vision_ok))
+            if self._session_vision_ok > 0
+            else 0
+        )
+        return {
+            "duration_s": duration_s,
+            "turns_count": int(self._session_moku_turns),
+            "interrupted_count": int(self._session_interrupted_turns),
+            "cards_captured": int(self._active_session_cards),
+            "vision_calls": int(self._session_vision_calls),
+            "vision_ok": int(self._session_vision_ok),
+            "vision_cache_hits": int(self._session_vision_cache_hits),
+            "vision_avg_ms": avg_ms,
+            "vision_models": dict(self._session_vision_models),
+        }
+
+    def record_vision_call(
+        self,
+        ok: bool,
+        model: str = "",
+        elapsed_ms: int = 0,
+        cached: bool = False,
+    ) -> dict[str, Any]:
+        clean_model = str(model or "").strip()[:64]
+        ms = max(0, int(elapsed_ms or 0))
+        with self._lock:
+            self._session_vision_calls += 1
+            if ok:
+                self._session_vision_ok += 1
+                if cached:
+                    self._session_vision_cache_hits += 1
+                self._session_vision_elapsed_ms_total += ms
+                if clean_model:
+                    self._session_vision_models[clean_model] = self._session_vision_models.get(clean_model, 0) + 1
+            return self._build_session_metrics_locked()
+
     def begin_session_log(self, mode: str = "audio") -> str:
         clean_mode = "omni" if str(mode or "").strip().lower() == "omni" else "audio"
         today_str = dt.date.today().isoformat()
@@ -479,6 +624,7 @@ class MokuState:
             self._active_session_turns = []
             self._active_session_cards = 0
             self._active_session_date = today_str
+            self._reset_session_metrics_locked()
             self._append_chat_log_file_locked(
                 today_str,
                 {
@@ -515,6 +661,10 @@ class MokuState:
                 self._active_session_key = f"sess_{int(time.time() * 1000)}"
                 self._active_session_date = today_str
             log_date = self._active_session_date or today_str
+            if turn["speaker"] == "moku":
+                self._session_moku_turns += 1
+                if turn["interrupted"]:
+                    self._session_interrupted_turns += 1
             self._active_session_turns.append(turn)
             if len(self._active_session_turns) > 200:
                 self._active_session_turns = self._active_session_turns[-200:]
@@ -768,6 +918,8 @@ class MokuState:
             if isinstance(cards, list) and cards:
                 custom: list[dict[str, Any]] = []
                 mastered: set[str] = set()
+                archived: set[str] = set()
+                remote_srs: dict[str, dict[str, Any]] = {}
                 default_ids = {c["id"] for c in DEFAULT_FLASHCARDS}
                 for item in cards:
                     if not isinstance(item, dict) or not item.get("id"):
@@ -775,6 +927,12 @@ class MokuState:
                     cid = str(item["id"])
                     if item.get("mastered"):
                         mastered.add(cid)
+                    if item.get("archived"):
+                        archived.add(cid)
+                    r_stage = max(0, int(item.get("review_stage") or 0))
+                    r_next = str(item.get("next_review_at") or "").strip()[:16]
+                    if r_stage > 0 or r_next:
+                        remote_srs[cid] = {"stage": r_stage, "next_review_at": r_next}
                     if cid not in default_ids:
                         kind = str(item.get("kind") or "chinglish").strip().lower()
                         if kind not in ("vocab", "stuck", "chinglish"):
@@ -793,8 +951,10 @@ class MokuState:
                 if remaining_outbox == 0:
                     self._custom_cards = custom[:60]
                     self._mastered_ids = mastered
+                    self._archived_ids = archived
+                    self._srs_state = remote_srs
                 else:
-                    # Keep unsynced local cards & mastered marks; append remote items not yet present locally
+                    # Keep unsynced local cards & mastered/archived/SRS marks; append remote items not yet present locally
                     local_ids = {str(c.get("id") or "") for c in self._custom_cards}
                     local_keys = {
                         (str(c.get("kind") or "chinglish"), str(c.get("native") or c.get("term") or "").strip().lower())
@@ -809,6 +969,12 @@ class MokuState:
                             local_keys.add(key)
                     self._custom_cards = merged[:60]
                     self._mastered_ids |= mastered
+                    self._archived_ids |= archived
+                    for cid, rs in remote_srs.items():
+                        cur_rs = self._srs_state.get(cid)
+                        if cur_rs is None or rs["stage"] > int(cur_rs.get("stage") or 0):
+                            self._srs_state[cid] = rs
+                self._cards_version += 1
             self._server_synced = (remaining_outbox == 0) and (not auth_err)
             self._save_persisted_locked()
         return self._server_synced
@@ -823,6 +989,7 @@ class MokuState:
             self._session_mode = sm
             self._session_phase = "connecting"
             self._session_started_at = time.monotonic()
+            self._reset_session_metrics_locked()
             self._session_applied_speed = self._speed
             self._speed_dirty_in_session = False
             self._pending_speed_sync = None
@@ -871,6 +1038,7 @@ class MokuState:
             self._speaking_active = False
             self._speaking_until = 0.0
             self._working_until = 0.0
+            self._vision_busy_count = 0
             self._practice_card = None
             if error:
                 self._mood = "cry"
@@ -878,7 +1046,12 @@ class MokuState:
                 self._mood_revert_at = time.monotonic() + 3.0
                 self._revert_mood = "happy"
                 self._revert_phrase = "Tap for a quick flashcard"
-            elif self._mood != "thanks":
+            elif self._mood == "thanks":
+                if self._mood_revert_at is None:
+                    self._mood_revert_at = time.monotonic() + 2.8
+                    self._revert_mood = "happy"
+                    self._revert_phrase = "Tap for a quick flashcard"
+            else:
                 self._mood = "happy"
                 self._phrase = "Tap for a quick flashcard"
                 self._mood_revert_at = None
@@ -1079,14 +1252,28 @@ class MokuState:
         return self.set_mood(nxt)
 
     def _card_at_locked(self, cards: list[dict[str, Any]], idx: int) -> dict[str, Any]:
+        archived_count = sum(1 for c in self._build_all_cards_locked() if c["archived"])
         if not cards:
-            return {"id": "", "chinglish": "", "native": "", "tip": "", "mastered": False, "index": 0, "total": 0}
+            return {
+                "id": "",
+                "chinglish": "",
+                "native": "",
+                "tip": "",
+                "mastered": False,
+                "archived": False,
+                "index": 0,
+                "total": 0,
+                "mastered_count": 0,
+                "pending_count": 0,
+                "archived_count": archived_count,
+            }
         wrapped = idx % len(cards)
         card = dict(cards[wrapped])
         card["index"] = wrapped + 1
         card["total"] = len(cards)
         card["mastered_count"] = sum(1 for c in cards if c["mastered"])
         card["pending_count"] = sum(1 for c in cards if not c["mastered"])
+        card["archived_count"] = archived_count
         return card
 
     def current_flashcard(self) -> dict[str, Any]:
@@ -1118,19 +1305,52 @@ class MokuState:
                 self._card_index = (self._card_index - 1) % len(cards)
             return self.current_flashcard()
 
-    def master_current_flashcard(self) -> dict[str, Any]:
+    def focus_flashcard(self, card_id: str, today: dt.date | None = None) -> dict[str, Any] | None:
+        cid = str(card_id or "").strip()
+        if not cid:
+            return None
         with self._lock:
-            cards = self._build_cards_locked()
+            cards = self._build_cards_locked(today=today)
+            for idx, c in enumerate(cards):
+                if c["id"] == cid:
+                    self._card_index = idx
+                    return self._card_at_locked(cards, idx)
+            return None
+
+    def pick_ambient_card(self, step: int = 0, today: dt.date | None = None) -> dict[str, Any] | None:
+        """Pick a due (unmastered & unarchived) flashcard for silent 0dB desk bubble breathing."""
+        with self._lock:
+            cards = self._build_cards_locked(include_archived=False, today=today)
+            due = [c for c in cards if c.get("is_due")]
+            if not due:
+                return None
+            return dict(due[int(step) % len(due)])
+
+    def master_current_flashcard(self, today: dt.date | None = None) -> dict[str, Any]:
+        today_obj = today or dt.date.today()
+        with self._lock:
+            cards = self._build_cards_locked(today=today_obj)
             mastered_id = ""
+            new_stage = 0
+            next_review_at = ""
+            interval_days = 0
             if cards:
                 idx = self._card_index % len(cards)
-                mastered_id = cards[idx]["id"]
-                self._mastered_ids.add(mastered_id)
-            cards_after = self._build_cards_locked()
+                cur = cards[idx]
+                mastered_id = cur["id"]
+                cur_stage = int(cur.get("review_stage") or 0)
+                new_stage, next_review_at, interval_days = compute_next_srs(cur_stage, today=today_obj)
+                self._srs_state[mastered_id] = {"stage": new_stage, "next_review_at": next_review_at}
+                if new_stage > len(SRS_INTERVALS_DAYS):
+                    self._mastered_ids.add(mastered_id)
+                else:
+                    self._mastered_ids.discard(mastered_id)
+                self._cards_version += 1
+            cards_after = self._build_cards_locked(today=today_obj)
             pending_after = sum(1 for c in cards_after if not c["mastered"])
             all_mastered = bool(cards_after and pending_after == 0)
             if cards_after:
-                # Keep unmastered cards at the front; move cleanly to the next card in deck
+                # Keep due cards at the front; move cleanly to the next card in deck
                 self._card_index = 0 if pending_after > 0 else ((self._card_index + 1) % len(cards_after))
             if all_mastered:
                 self._mode = "desk"
@@ -1153,6 +1373,10 @@ class MokuState:
             result = {
                 "ok": True,
                 "mastered_id": mastered_id,
+                "review_stage": new_stage,
+                "next_review_at": next_review_at,
+                "interval_days": interval_days,
+                "graduated": new_stage > len(SRS_INTERVALS_DAYS),
                 "mastered_count": sum(1 for c in cards_after if c["mastered"]),
                 "pending_count": pending_after,
                 "all_mastered": all_mastered,
@@ -1162,11 +1386,134 @@ class MokuState:
                 "mode": self._mode,
             }
         if mastered_id and self.server_client is not None:
+            def _push_srs() -> None:
+                try:
+                    self.server_client.mark_mastered(
+                        mastered_id,
+                        True,
+                        srs=True,
+                        review_stage=new_stage,
+                        next_review_at=next_review_at,
+                    )
+                except TypeError:
+                    self.server_client.mark_mastered(mastered_id, True)
+            threading.Thread(target=_push_srs, daemon=True).start()
+        return result
+
+    def _find_card_for_archive_locked(
+        self,
+        term: str = "",
+        card_id: str = "",
+        archived: bool = True,
+    ) -> dict[str, Any] | None:
+        all_cards = self._build_all_cards_locked()
+        cid = str(card_id or "").strip()
+        if cid:
+            for c in all_cards:
+                if c["id"] == cid:
+                    return c
+            return None
+
+        clean_term = normalize_phrase(term, max_len=100).strip(" '\"“”‘’.,!?").lower()
+        if not clean_term:
+            # No explicit term: allow archiving the active practice_card in [CARD_PRACTICE]
+            if self._practice_card and self._practice_card.get("id"):
+                pid = str(self._practice_card["id"])
+                for c in all_cards:
+                    if c["id"] == pid:
+                        return c
+            return None
+
+        # Prefer unarchived cards when archiving, and archived cards when unarchiving
+        preferred = [c for c in all_cards if (not c["archived"] if archived else c["archived"])]
+        pool = preferred + [c for c in all_cards if c not in preferred]
+
+        def _norm(s: str) -> str:
+            return normalize_phrase(s, max_len=120).strip(" '\"“”‘’.,!?").lower()
+
+        for c in pool:
+            if _norm(c.get("term") or c.get("native") or "") == clean_term:
+                return c
+        for c in pool:
+            if clean_term in _norm(c.get("term") or c.get("native") or ""):
+                return c
+        for c in pool:
+            if clean_term in _norm(c.get("context") or c.get("chinglish") or "") or clean_term in _norm(c.get("meaning_zh") or c.get("tip") or ""):
+                return c
+        return None
+
+    def archive_flashcard(
+        self,
+        term: str = "",
+        card_id: str = "",
+        archived: bool = True,
+    ) -> dict[str, Any]:
+        target_flag = bool(archived)
+        with self._lock:
+            card = self._find_card_for_archive_locked(term=term, card_id=card_id, archived=target_flag)
+            if card is None:
+                if not str(term or "").strip() and not str(card_id or "").strip():
+                    raise ValueError("Please specify which card term to archive.")
+                raise ValueError(f"Flashcard not found for: {term or card_id}")
+            cid = str(card["id"])
+            card_term = str(card.get("term") or card.get("native") or cid)
+            if target_flag:
+                self._archived_ids.add(cid)
+                if self._practice_card and str(self._practice_card.get("id") or "") == cid:
+                    self._practice_card = None
+            else:
+                self._archived_ids.discard(cid)
+            self._cards_version += 1
+
+            active_after = self._build_cards_locked(include_archived=False)
+            archived_count = sum(1 for c in self._build_all_cards_locked() if c["archived"])
+            if active_after:
+                self._card_index = self._card_index % len(active_after)
+            else:
+                self._card_index = 0
+                if self._mode == "flashcard":
+                    self._mode = "desk"
+                    self._mood = "ok"
+                    self._phrase = "All cards archived!"
+                    self._mood_updated_at = time.time()
+                    self._mood_revert_at = time.monotonic() + 2.4
+                    self._revert_mood = "happy"
+                    self._revert_phrase = "Tap for a quick flashcard"
+            self._working_until = max(self._working_until, time.monotonic() + 1.8)
+            self._save_persisted_locked()
+            result = {
+                "ok": True,
+                "action": "archive" if target_flag else "unarchive",
+                "card_id": cid,
+                "term": card_term,
+                "archived": target_flag,
+                "remaining_cards": len(active_after),
+                "pending_count": sum(1 for c in active_after if not c["mastered"]),
+                "archived_count": archived_count,
+                "deck_empty": len(active_after) == 0,
+                "mode": self._mode,
+            }
+
+        if cid and self.server_client is not None and hasattr(self.server_client, "mark_archived"):
             threading.Thread(
-                target=lambda: self.server_client.mark_mastered(mastered_id, True),
+                target=lambda: self.server_client.mark_archived(cid, target_flag),
                 daemon=True,
             ).start()
         return result
+
+    def archive_current_flashcard(self) -> dict[str, Any]:
+        with self._lock:
+            cards = self._build_cards_locked(include_archived=False)
+            if not cards:
+                return {
+                    "ok": False,
+                    "error": "No active flashcards to archive",
+                    "remaining_cards": 0,
+                    "deck_empty": True,
+                }
+            idx = self._card_index % len(cards)
+            cid = str(cards[idx]["id"])
+        return self.archive_flashcard(card_id=cid, archived=True)
 
     def get_today_mission(self) -> dict[str, Any]:
         with self._lock:
@@ -1296,6 +1643,7 @@ class MokuState:
                 self._custom_cards.insert(0, card)
                 self._active_session_cards += 1
             self._card_index = 0
+            self._cards_version += 1
             # Brief note-taking keyboard pose + cute capture animation WITHOUT disrupting mood or subtitle
             self._working_until = max(self._working_until, time.monotonic() + 2.2)
             self._card_capture_seq += 1
@@ -1391,6 +1739,7 @@ class MokuState:
             }
             self._custom_cards.insert(0, card)
             self._card_index = 0
+            self._cards_version += 1
             self._active_session_cards += 1
             self._working_until = max(self._working_until, time.monotonic() + 2.2)
             self._card_capture_seq += 1
@@ -1517,6 +1866,8 @@ class MokuState:
                 self._flame_burst_seq += 1
             self._last_practice_at = now_iso
             self._sessions_count += 1
+            self._session_finished = True
+            session_metrics = self._build_session_metrics_locked()
             entry = {
                 "session_no": self._sessions_count,
                 "mode": clean_mode,
@@ -1524,6 +1875,7 @@ class MokuState:
                 "streak_days": self._streak_days,
                 "total_practice_days": self._total_practice_days,
                 "missed_saved": len(saved_missed),
+                "metrics": session_metrics,
                 "ts": now_iso,
             }
             self._append_jsonl_locked(self.sessions_file, entry)
@@ -1545,6 +1897,7 @@ class MokuState:
                 clean_mode,
                 missed_cards=saved_missed or None,
                 session_key=sess_key,
+                metrics=session_metrics,
             )
             synced = bool(resp and resp.get("ok"))
             if synced:
@@ -1567,6 +1920,35 @@ class MokuState:
             "mood": self._mood,
             "phrase": self._phrase,
         }
+
+    def auto_finish_session_if_needed(
+        self,
+        mode: str = "audio",
+        min_turns: int = 2,
+        min_duration_s: float = 20.0,
+    ) -> dict[str, Any] | None:
+        """Fallback finish_session when user manually taps Stop after meaningful practice."""
+        clean_mode = "omni" if str(mode or "").strip().lower() == "omni" else "audio"
+        with self._lock:
+            if self._session_finished:
+                return None
+            duration_s = max(0.0, time.monotonic() - self._session_started_at) if self._session_started_at else 0.0
+            turns = int(self._session_moku_turns)
+            cards = int(self._active_session_cards)
+            if turns < int(min_turns) and duration_s < float(min_duration_s) and cards <= 0:
+                return None
+            dur_int = int(round(duration_s))
+            dur_str = f"{dur_int // 60}m{dur_int % 60:02d}s" if dur_int >= 60 else f"{dur_int}s"
+            if self._practice_card and self._practice_card.get("term"):
+                term = normalize_phrase(str(self._practice_card["term"]), max_len=48)
+                auto_summary = f"Practiced flashcard '{term}' ({turns} turns, {dur_str})"
+            elif clean_mode == "omni":
+                v_calls = int(self._session_vision_calls)
+                auto_summary = f"Show & Tell session ({turns} turns, {v_calls} snaps, {dur_str})"
+            else:
+                short_topic = normalize_phrase(self._topic, max_len=64)
+                auto_summary = f"Speaking practice: {short_topic} ({turns} turns, {dur_str})"
+        return self.finish_session(auto_summary, mode=clean_mode)
 
     def record_frame_fps(self, fps: float) -> None:
         with self._lock:
@@ -1677,6 +2059,7 @@ class MokuState:
                 "cards_total": len(cards),
                 "mastered_count": mastered_count,
                 "pending_count": pending_count,
+                "archived_count": sum(1 for c in self._build_all_cards_locked() if c["archived"]),
                 "current_card": current,
                 "topic": self._topic,
                 "server_synced": sync_status == "synced",
@@ -1701,6 +2084,7 @@ class MokuState:
                     and (self._speaking_until <= 0.0 or time.monotonic() < self._speaking_until)
                 ),
                 "working_active": bool(time.monotonic() < self._working_until),
+                "vision_busy": bool(self._vision_busy_count > 0),
                 "spoken_text": self._spoken_text,
                 "spoken_updated_at": round(self._spoken_updated_at, 3),
                 "card_capture_seq": self._card_capture_seq,

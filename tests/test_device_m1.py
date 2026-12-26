@@ -570,8 +570,113 @@ class TestVisionSnapshotBridge(unittest.TestCase):
                 self.assertTrue(health["cam_latest_jpg_live"])
                 self.assertEqual(health["cam_snap_source"], "ai")
                 self.assertGreaterEqual(health["cam_snap_seq"], 3)
+
+                # Fine-grained focus ("label text") bypasses generic prefetch cache and re-describes the SAME pinned JPEG
+                pinned_bytes_2 = b"\xff\xd8\xff\xe0BOTTLELABELJPEG\xff\xd9"
+                latest_jpg.write_bytes(pinned_bytes_2)
+                calls_before_pin2 = len(seen_calls)
+                code, p_res2, _ = post("/control", {"action": "snap_camera"})
+                self.assertEqual(code, 200)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and len(seen_calls) == calls_before_pin2:
+                    time.sleep(0.02)
+                code, body3, _ = post("/tools/look_at_camera", {"focus": "label text"})
+                self.assertEqual(code, 200)
+                self.assertEqual(body3["source"], "pinned")
+                self.assertFalse(body3["cached"])
+                self.assertTrue(body3["focus_bypass"])
+                self.assertEqual(len(seen_calls), calls_before_pin2 + 2)
+                self.assertEqual(seen_calls[-1][0], pinned_bytes_2)
+                self.assertIn("label text", seen_calls[-1][1])
             finally:
                 server.stop()
+
+    def test_camera_frame_quality_and_session_metrics_ledger(self) -> None:
+        harness_dir = REPO_ROOT / "device" / "harness"
+        if str(harness_dir) not in sys.path:
+            sys.path.insert(0, str(harness_dir))
+        from moku_camera_feeder import check_frame_quality
+        from vision_snapshot import focus_requires_fresh_describe
+
+        # Focus classifier: generic object reuses cache; fine detail bypasses cache
+        self.assertFalse(focus_requires_fresh_describe(""))
+        self.assertFalse(focus_requires_fresh_describe("the mug"))
+        self.assertTrue(focus_requires_fresh_describe("label text"))
+        self.assertTrue(focus_requires_fresh_describe("read the brand logo"))
+        self.assertTrue(focus_requires_fresh_describe("包装上的文字"))
+
+        # Frame quality guard: rejects pitch-black flat frame & random TV static; accepts normal gradient scene
+        w, h = 200, 150
+        black_flat = bytes(w * h * 3)
+        ok_b, reason_b = check_frame_quality(black_flat, w, h)
+        self.assertFalse(ok_b)
+        self.assertEqual(reason_b, "dark_flat")
+
+        # Deterministic high-frequency static (alternating 0/255 across adjacent pixels)
+        static_buf = bytearray(w * h * 3)
+        for idx in range(0, len(static_buf), 6):
+            static_buf[idx : idx + 3] = b"\x00\xff\x00"
+            static_buf[idx + 3 : idx + 6] = b"\xff\x00\xff"
+        ok_s, reason_s = check_frame_quality(bytes(static_buf), w, h)
+        self.assertFalse(ok_s)
+        self.assertEqual(reason_s, "static_noise")
+
+        # Smooth natural gradient frame -> ok
+        grad_buf = bytearray(w * h * 3)
+        for y in range(h):
+            val = 40 + (y * 160) // h
+            row_start = y * w * 3
+            for x in range(w):
+                p = row_start + x * 3
+                grad_buf[p] = min(255, val + (x * 40) // w)
+                grad_buf[p + 1] = val
+                grad_buf[p + 2] = max(0, val - 15)
+        ok_g, reason_g = check_frame_quality(bytes(grad_buf), w, h)
+        self.assertTrue(ok_g)
+        self.assertEqual(reason_g, "ok")
+
+        # Session metrics accumulation & push_finish_session forwarding
+        captured_push: list[dict] = []
+
+        class StubClient:
+            configured = True
+            server_url = "http://stub"
+            auth_error = False
+
+            def outbox_count(self) -> int:
+                return 0
+
+            def push_vocab_card(self, *args, **kwargs):
+                return {"ok": True}
+
+            def push_finish_session(self, summary, mode="audio", missed_cards=None, session_key="", metrics=None):
+                captured_push.append(
+                    {"summary": summary, "mode": mode, "session_key": session_key, "metrics": metrics}
+                )
+                return {"ok": True, "streak_days": 1, "total_practice_days": 1}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = MokuState(data_dir=Path(tmp), server_client=StubClient())
+            state.enter_session("omni")
+            state.begin_session_log("omni")
+            state.record_chat_turn("moku", "Hold something up!", gap_s=1.0, interrupted=False)
+            state.record_chat_turn("moku", "Oh nice ceramic mug!", gap_s=2.0, interrupted=True)
+            state.record_vision_call(ok=True, model="MiniCPM-V-4.7-35B-A3B", elapsed_ms=420, cached=True)
+            state.record_vision_call(ok=True, model="MiniCPM-V-4.7-1B", elapsed_ms=680, cached=False)
+            state.record_vision_call(ok=False, model="", elapsed_ms=0, cached=False)
+            state.save_vocab_card("ceramic", "陶瓷的", "Nice ceramic mug!", kind="vocab")
+            fin = state.finish_session("Showed my coffee mug", mode="omni")
+            self.assertTrue(fin["ok"])
+            self.assertEqual(len(captured_push), 1)
+            m = captured_push[0]["metrics"]
+            self.assertEqual(m["turns_count"], 2)
+            self.assertEqual(m["interrupted_count"], 1)
+            self.assertEqual(m["cards_captured"], 1)
+            self.assertEqual(m["vision_calls"], 3)
+            self.assertEqual(m["vision_ok"], 2)
+            self.assertEqual(m["vision_cache_hits"], 1)
+            self.assertEqual(m["vision_avg_ms"], 550)
+            self.assertEqual(m["vision_models"], {"MiniCPM-V-4.7-35B-A3B": 1, "MiniCPM-V-4.7-1B": 1})
 
 
 class TestVoiceSettingsAndPacePiggyback(unittest.TestCase):
@@ -713,14 +818,102 @@ class TestFlashcardSwipeAndHitbox(unittest.TestCase):
         ):
             self.assertIsNone(hit(dummy, px, py, "flashcard"))
 
+        # Top-bar Archive button hits cleanly without colliding with Back
         def center(rect: tuple[int, int, int, int]) -> tuple[int, int]:
             rx, ry, rw, rh = rect
             return (rx + rw // 2, ry + rh // 2)
 
+        self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_ARCHIVE), "flashcard"), "archive")
         self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_CHAT_CARD), "flashcard"), "chat_card")
         self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_MASTER), "flashcard"), "master")
         self.assertEqual(hit(dummy, *center(dev_main.RECT_BTN_NEXT), "flashcard"), "next")
         self.assertEqual(hit(dummy, *center(dev_main.RECT_BACK), "flashcard"), "back")
+
+    def test_archive_flashcard_via_ui_control_and_voice_tool(self) -> None:
+        archived_sync_calls: list[tuple[str, bool]] = []
+
+        class StubClient:
+            configured = True
+            server_url = "http://stub"
+            auth_error = False
+
+            def outbox_count(self) -> int:
+                return 0
+
+            def push_vocab_card(self, *args, **kwargs):
+                return {"ok": True}
+
+            def mark_archived(self, card_id: str, archived: bool = True):
+                archived_sync_calls.append((card_id, bool(archived)))
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = MokuState(data_dir=Path(tmp), server_client=StubClient())
+            saved = state.save_vocab_card("pick-me-up", "提神饮品", "Coffee is a great pick-me-up.", kind="vocab")
+            card_id = saved["card_id"]
+            state.save_vocab_card("decaf", "低因咖啡", "Try decaf after dinner.", kind="vocab")
+            initial_total = state.snapshot()["cards_total"]
+
+            server = MokuBridgeServer(state, host="127.0.0.1", port=0, quiet=True)
+            server.start()
+            base = f"http://{server.address[0]}:{server.address[1]}"
+
+            def post(path: str, payload: dict) -> tuple[int, dict, int]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        raw = resp.read()
+                        return resp.status, json.loads(raw.decode("utf-8")), len(raw)
+                except urllib.error.HTTPError as err:
+                    raw = err.read()
+                    return err.code, json.loads(raw.decode("utf-8")), len(raw)
+
+            try:
+                # 1) Voice archive with empty term and no practice_card -> 400 honest prompt
+                code, bad, _ = post("/tools/archive_flashcard", {})
+                self.assertEqual(code, 400)
+                self.assertFalse(bad["ok"])
+
+                # 2) Voice archive by term removes card from active deck & persists
+                code, res, n = post("/tools/archive_flashcard", {"term": "pick-me-up"})
+                self.assertEqual(code, 200)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["card_id"], card_id)
+                self.assertEqual(res["remaining_cards"], initial_total - 1)
+                self.assertEqual(res["archived_count"], 1)
+                self.assertLessEqual(n, MAX_TOOL_RESPONSE_BYTES)
+
+                # 3) Voice unarchive restores the card cleanly
+                code, unres, _ = post("/tools/archive_flashcard", {"term": "pick-me-up", "action": "unarchive"})
+                self.assertEqual(code, 200)
+                self.assertFalse(unres["archived"])
+                self.assertEqual(unres["remaining_cards"], initial_total)
+
+                # 4) Voice archive without term during [CARD_PRACTICE] targets active practice_card
+                state.set_practice_card({"id": card_id, "term": "pick-me-up", "meaning_zh": "提神饮品"})
+                code, pres, _ = post("/tools/archive_flashcard", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(pres["card_id"], card_id)
+                self.assertIsNone(state.snapshot()["practice_card"])
+
+                # 5) UI /control archive_card archives current flashcard
+                cur_before = state.current_flashcard()["id"]
+                code, cres, _ = post("/control", {"action": "archive_card"})
+                self.assertEqual(code, 200)
+                self.assertEqual(cres["card_id"], cur_before)
+                self.assertEqual(cres["archived_count"], 2)
+
+                # Reload from disk preserves archived_ids
+                reloaded = MokuState(data_dir=Path(tmp))
+                self.assertEqual(reloaded.snapshot()["archived_count"], 2)
+                self.assertEqual(reloaded.snapshot()["cards_total"], initial_total - 2)
+            finally:
+                server.stop()
 
     def test_card_swipe_controller_gestures_and_spring(self) -> None:
         import main as dev_main
@@ -809,10 +1002,148 @@ class TestFlashcardSwipeAndHitbox(unittest.TestCase):
 
         # animate_step(+1) settles smoothly to 0.0
         ctrl.animate_step(1, 12.0)
+        self.assertTrue(ctrl.is_animating())
         self.assertAlmostEqual(ctrl.offset_x, stride, places=3)
         for k in range(1, 50):
             ctrl.tick(12.0 + k * 0.025)
         self.assertEqual(ctrl.offset_x, 0.0)
+        self.assertFalse(ctrl.is_animating())
+
+    def test_backlight_controller_and_desk_bubble_hitbox(self) -> None:
+        import main as dev_main
+
+        dummy = object()
+        hit = dev_main.MokuDeviceApp._hit_button
+        bx, by, bw, bh = dev_main.RECT_BUBBLE
+        self.assertEqual(hit(dummy, bx + bw // 2, by + bh // 2, "desk"), "open_ambient_card")
+        cx, cy, cw, ch = dev_main.RECT_BTN_CARD
+        self.assertEqual(hit(dummy, cx + cw // 2, cy + ch // 2, "desk"), "open_card")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bl_dir = Path(tmp) / "panel0"
+            bl_dir.mkdir(parents=True)
+            b_file = bl_dir / "brightness"
+            m_file = bl_dir / "max_brightness"
+            b_file.write_text("100", encoding="utf-8")
+            m_file.write_text("100", encoding="utf-8")
+
+            ctl = dev_main.BacklightController(backlight_root=Path(tmp), dim_after_s=10.0, dim_ratio=0.2)
+            self.assertTrue(ctl.available)
+            self.assertFalse(ctl.update(sleeping=True, now=100.0))
+            self.assertFalse(ctl.update(sleeping=True, now=109.0))
+            self.assertEqual(b_file.read_text(encoding="utf-8").strip(), "100")
+
+            # After 10s continuous sleeping -> dims to 20
+            self.assertTrue(ctl.update(sleeping=True, now=110.5))
+            self.assertTrue(ctl.dimmed)
+            self.assertEqual(b_file.read_text(encoding="utf-8").strip(), "20")
+
+            # Wake / touch -> restores original brightness 100
+            self.assertFalse(ctl.update(sleeping=False, now=112.0))
+            self.assertFalse(ctl.dimmed)
+            self.assertEqual(b_file.read_text(encoding="utf-8").strip(), "100")
+
+    def test_auto_finish_session_and_srs_ambient_and_vision_busy(self) -> None:
+        import datetime as dt
+        from vision_snapshot import VisionSnapshotService
+
+        pushed: list[dict] = []
+
+        class StubClient:
+            configured = True
+            server_url = "http://stub"
+            auth_error = False
+
+            def outbox_count(self) -> int:
+                return 0
+
+            def push_vocab_card(self, *args, **kwargs):
+                return {"ok": True}
+
+            def mark_mastered(self, *args, **kwargs):
+                return {"ok": True}
+
+            def push_finish_session(self, summary, mode="audio", missed_cards=None, session_key="", metrics=None):
+                pushed.append({"summary": summary, "mode": mode, "metrics": metrics})
+                return {"ok": True, "streak_days": 1, "total_practice_days": 1}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = MokuState(data_dir=Path(tmp), server_client=StubClient())
+
+            # 1) Too short & <2 turns & 0 cards -> skipped (returns None)
+            state.enter_session("audio")
+            state.begin_session_log("audio")
+            state.record_chat_turn("moku", "Hi!")
+            skip_res = state.auto_finish_session_if_needed("audio", min_turns=2, min_duration_s=20.0)
+            self.assertIsNone(skip_res)
+            self.assertEqual(len(pushed), 0)
+
+            # 2) >=2 turns triggers auto-finish once, and second call is idempotent
+            state.record_chat_turn("moku", "How was your morning?")
+            ok_res = state.auto_finish_session_if_needed("audio", min_turns=2, min_duration_s=20.0)
+            self.assertIsNotNone(ok_res)
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(len(pushed), 1)
+            self.assertEqual(pushed[0]["metrics"]["turns_count"], 2)
+            dup_res = state.auto_finish_session_if_needed("audio", min_turns=2, min_duration_s=20.0)
+            self.assertIsNone(dup_res)
+            self.assertEqual(len(pushed), 1)
+
+            # 3) 3-stage SRS (+1d -> +3d -> +7d -> graduated), ambient card pick & focus
+            saved = state.save_vocab_card("unwind", "放松一下", "I like to unwind with tea.", kind="vocab")
+            cid = saved["card_id"]
+            self.assertIsNotNone(state.focus_flashcard(cid))
+            self.assertEqual(state.current_flashcard()["id"], cid)
+
+            d0 = dt.date(2026, 12, 26)
+            r1 = state.master_current_flashcard(today=d0)
+            self.assertEqual(r1["review_stage"], 1)
+            self.assertEqual(r1["interval_days"], 1)
+            self.assertEqual(r1["next_review_at"], "2026-12-27")
+            self.assertFalse(r1["graduated"])
+
+            # Still hidden from due ambient cards on d0, resurfaces on d0 + 1d
+            amb_d0 = state.pick_ambient_card(0, today=d0)
+            self.assertTrue(amb_d0 is None or amb_d0["id"] != cid)
+            d1 = dt.date(2026, 12, 27)
+            state.focus_flashcard(cid, today=d1)
+            r2 = state.master_current_flashcard(today=d1)
+            self.assertEqual(r2["review_stage"], 2)
+            self.assertEqual(r2["interval_days"], 3)
+            self.assertEqual(r2["next_review_at"], "2026-12-30")
+
+            d2 = dt.date(2026, 12, 30)
+            state.focus_flashcard(cid, today=d2)
+            r3 = state.master_current_flashcard(today=d2)
+            self.assertEqual(r3["review_stage"], 3)
+            self.assertEqual(r3["interval_days"], 7)
+            self.assertEqual(r3["next_review_at"], "2027-01-06")
+
+            d3 = dt.date(2027, 1, 6)
+            state.focus_flashcard(cid, today=d3)
+            r4 = state.master_current_flashcard(today=d3)
+            self.assertEqual(r4["review_stage"], 4)
+            self.assertTrue(r4["graduated"])
+            self.assertEqual(r4["next_review_at"], "")
+
+            # 4) VisionSnapshotService on_busy_change toggles state.vision_busy cleanly
+            busy_trace: list[bool] = []
+            def _on_busy(flag: bool) -> None:
+                busy_trace.append(flag)
+                state.set_vision_busy(flag)
+
+            snap_file = Path(tmp) / "snap.jpg"
+            snap_file.write_bytes(b"\xff\xd8\xff" + b"\x00" * 512 + b"\xff\xd9")
+            svc = VisionSnapshotService(
+                latest_jpg_path=snap_file,
+                pinned_jpg_path=Path(tmp) / "pinned.jpg",
+                describe_fn=lambda jpg, prompt: ("A desk mug.", "MiniCPM-V-4.7-35B-A3B"),
+                on_busy_change=_on_busy,
+            )
+            res_v = svc.look_at_camera(focus="mug", session_mode="omni")
+            self.assertTrue(res_v["ok"])
+            self.assertEqual(busy_trace, [True, False])
+            self.assertFalse(state.snapshot()["vision_busy"])
 
 
 if __name__ == "__main__":

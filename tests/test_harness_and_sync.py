@@ -22,11 +22,13 @@ from app import MokuServer
 from apply_config import (
     apply_speed_to_prompt as apply_cfg_speed,
     build_config,
+    compute_aec_profile as apply_compute_aec_profile,
     map_ui_volume_to_o5 as apply_map_ui_volume,
     read_system_volume as apply_read_sys_vol,
     read_system_volume_scale as apply_read_sys_scale,
 )
 from o5_runner import (
+    DEFAULT_ALSA_BASE_RX_DIG_GAIN,
     DEFAULT_ALSA_MAX_ANA_GAIN,
     DEFAULT_ALSA_MAX_GAIN,
     MAX_O5_OUTPUT_VOLUME,
@@ -34,6 +36,7 @@ from o5_runner import (
     apply_camera_mode_to_prompt,
     apply_card_practice_to_prompt,
     apply_speed_to_prompt as runner_cfg_speed,
+    compute_aec_profile as runner_compute_aec_profile,
     find_o5_harness_dir,
     map_ui_volume_to_alsa,
     map_ui_volume_to_o5 as runner_map_ui_volume,
@@ -95,10 +98,11 @@ class TestApplyConfig(unittest.TestCase):
         self.assertEqual(merged["video"]["width"], 320)
         self.assertEqual(merged["video"]["height"], 240)
         self.assertEqual(merged["video"]["jpegQuality"], 38)
-        self.assertEqual(len(merged["tools"]["custom"]["http"]), 8)
+        self.assertEqual(len(merged["tools"]["custom"]["http"]), 9)
         self.assertEqual(merged["tools"]["custom"]["http"][0]["url"], "http://127.0.0.1:18790/tools/set_moku_mood")
         tool_names = [t["name"] for t in merged["tools"]["custom"]["http"]]
         self.assertIn("save_vocab_card", tool_names)
+        self.assertIn("archive_flashcard", tool_names)
         self.assertIn("get_recent_chats", tool_names)
         self.assertIn("look_at_camera", tool_names)
         self.assertIn("set_voice_settings", tool_names)
@@ -261,9 +265,26 @@ class TestO5Runner(unittest.TestCase):
             self.assertEqual(map_fn(30, scale=0.3), 10)
             self.assertEqual(map_fn(50, scale=0.3), 15)
             self.assertEqual(map_fn(60, scale=0.3), 18)
-            self.assertEqual(map_fn(76, scale=0.3), 20)
-            self.assertEqual(map_fn(100, scale=0.3), 20)
-            self.assertEqual(map_fn(100, scale=0.8), 20)
+            self.assertEqual(map_fn(76, scale=0.3), 23)
+            self.assertEqual(map_fn(100, scale=0.3), 30)
+            self.assertEqual(map_fn(100, scale=0.8), 36)
+
+    def test_compute_aec_profile_follows_volume(self) -> None:
+        expected = {
+            0: (0.35, 350, 0),
+            10: (0.45, 300, 0),
+            40: (0.45, 300, 0),
+            60: (0.35, 367, 0),
+            76: (0.27, 430, 4),
+            100: (0.15, 550, 10),
+        }
+        for vol, (duck, tail_ms, rx_trim) in expected.items():
+            p_apply = apply_compute_aec_profile(vol)
+            p_runner = runner_compute_aec_profile(vol)
+            self.assertEqual(p_apply, p_runner)
+            self.assertEqual(p_runner["mic_duck_while_playing"], duck)
+            self.assertEqual(p_runner["gate_tail_ms"], tail_ms)
+            self.assertEqual(p_runner["rx_dig_trim_steps"], rx_trim)
 
     def test_write_system_volume_and_idempotent_speed_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -317,7 +338,8 @@ class TestO5Runner(unittest.TestCase):
                 system_configs_path=sys_cfg,
             )
             self.assertEqual(runner.status()["system_volume"], 76)
-            self.assertEqual(runner.status()["o5_output_volume"], 20)
+            self.assertEqual(runner.status()["o5_output_volume"], 23)
+            self.assertEqual(runner.status()["aec_profile"], runner_compute_aec_profile(76))
 
             # Explicit override keeps outputVolume=0 untouched
             res1 = runner.start(mode="audio", config_path=override_cfg)
@@ -325,18 +347,19 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
             self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
 
-            # Default launch maps UI volume (76 * 0.3 clamped to 20) and enables mic gate + echoTrace
+            # Default launch maps UI volume (76 * 0.3 = 23) and couples AEC profile to volume
             res2 = runner.start(mode="audio")
             self.assertTrue(res2["ok"])
             runner.stop()
             synced_cfg = json.loads(default_cfg.read_text(encoding="utf-8"))
             synced_audio = synced_cfg["audio"]
-            self.assertEqual(synced_audio["outputVolume"], 20)
+            aec76 = runner_compute_aec_profile(76)
+            self.assertEqual(synced_audio["outputVolume"], 23)
             self.assertTrue(synced_audio["echoCancel"])
             self.assertTrue(synced_audio["micGateWhilePlaying"])
-            self.assertEqual(synced_audio["gateTailMs"], 350)
+            self.assertEqual(synced_audio["gateTailMs"], aec76["gate_tail_ms"])
             self.assertTrue(synced_audio["residualEchoGuard"])
-            self.assertEqual(synced_audio["micDuckWhilePlaying"], 0.35)
+            self.assertEqual(synced_audio["micDuckWhilePlaying"], aec76["mic_duck_while_playing"])
             self.assertTrue(synced_audio["echoTrace"])
             self.assertEqual(synced_cfg["log"]["level"], "debug")
 
@@ -594,12 +617,15 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
 
     def test_map_ui_volume_to_alsa_curve(self) -> None:
+        self.assertEqual(DEFAULT_ALSA_MAX_GAIN, 40)
         m0 = map_ui_volume_to_alsa(0)
         self.assertTrue(m0["mute"])
         self.assertEqual(m0["ana_gain"], 0)
         self.assertEqual(m0["dig_gain"], 0)
+        self.assertEqual(m0["rx_dig_gain"], DEFAULT_ALSA_BASE_RX_DIG_GAIN)
 
         prev_score = -1
+        prev_rx = DEFAULT_ALSA_BASE_RX_DIG_GAIN
         for v in (10, 20, 40, 60, 80, 100):
             cur = map_ui_volume_to_alsa(v)
             self.assertFalse(cur["mute"])
@@ -607,13 +633,16 @@ class TestO5Runner(unittest.TestCase):
             self.assertLessEqual(cur["ana_gain"], DEFAULT_ALSA_MAX_ANA_GAIN)
             self.assertGreaterEqual(cur["dig_gain"], 0)
             self.assertLessEqual(cur["dig_gain"], DEFAULT_ALSA_MAX_GAIN)
+            self.assertLessEqual(cur["rx_dig_gain"], prev_rx)
             score = cur["ana_gain"] * 0.37 + cur["dig_gain"] * 0.50
             self.assertGreater(score, prev_score)
             prev_score = score
+            prev_rx = cur["rx_dig_gain"]
 
         m100 = map_ui_volume_to_alsa(100)
         self.assertEqual(m100["ana_gain"], DEFAULT_ALSA_MAX_ANA_GAIN)
-        self.assertEqual(m100["dig_gain"], DEFAULT_ALSA_MAX_GAIN)
+        self.assertEqual(m100["dig_gain"], 40)
+        self.assertEqual(m100["rx_dig_gain"], 5)
 
     def test_live_alsa_volume_up_down_mute_restore_and_override_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,6 +677,8 @@ class TestO5Runner(unittest.TestCase):
                 "TX RIGHT DIG GAIN": 15,
                 "TX LEFT ANA GAIN": 49,
                 "TX RIGHT ANA GAIN": 49,
+                "RX LEFT DIG GAIN": 15,
+                "RX RIGHT DIG GAIN": 15,
                 "DAC MUTE": "off",
             }
             calls: list[list[str]] = []
@@ -672,13 +703,14 @@ class TestO5Runner(unittest.TestCase):
             runner.stop()
             self.assertEqual(json.loads(override_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], 0)
 
-            # 2) Starting muted (0%) keeps digital carrier outputVolume=20 and sets DAC MUTE=on
+            # 2) Starting muted (0%) keeps digital carrier outputVolume=36 and sets DAC MUTE=on
             res = runner.start(mode="audio")
             self.assertTrue(res["ok"])
             self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], MAX_O5_OUTPUT_VOLUME)
             self.assertEqual(mixer_state["DAC MUTE"], "on")
             self.assertEqual(mixer_state["TX LEFT ANA GAIN"], 0)
             self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 0)
+            self.assertEqual(mixer_state["RX LEFT DIG GAIN"], 15)
 
             # 3) Raise live to 60% -> unmutes and raises ANA gain
             runner.apply_live_volume(60)
@@ -686,25 +718,99 @@ class TestO5Runner(unittest.TestCase):
             mid_ana = mixer_state["TX LEFT ANA GAIN"]
             mid_dig = mixer_state["TX LEFT DIG GAIN"]
             self.assertGreater(mid_ana, 0)
+            self.assertEqual(mixer_state["RX LEFT DIG GAIN"], 15)
             self.assertEqual(json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]["outputVolume"], MAX_O5_OUTPUT_VOLUME)
 
-            # 4) Raise further to 100% -> exceeds previous gain ceiling (bug fix: no lock to start gain)
+            # 4) Raise further to 100% -> exceeds boot TX DIG GAIN=15 ceiling, trims RX DIG GAIN, tightens AEC config
             runner.apply_live_volume(100)
             self.assertGreaterEqual(mixer_state["TX LEFT ANA GAIN"], mid_ana)
             self.assertGreaterEqual(mixer_state["TX LEFT DIG GAIN"], mid_dig)
             self.assertEqual(mixer_state["TX LEFT ANA GAIN"], DEFAULT_ALSA_MAX_ANA_GAIN)
-            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], DEFAULT_ALSA_MAX_GAIN)
+            self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 40)
+            self.assertEqual(mixer_state["RX LEFT DIG GAIN"], 5)
+            self.assertEqual(mixer_state["RX RIGHT DIG GAIN"], 5)
+            audio100 = json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]
+            self.assertEqual(audio100["outputVolume"], 36)
+            self.assertEqual(audio100["micDuckWhilePlaying"], 0.15)
+            self.assertEqual(audio100["gateTailMs"], 550)
 
-            # 5) Lower live to 25% -> reduces ANA gain significantly
+            # 5) Lower live to 25% -> reduces ANA/DIG gain, restores RX DIG GAIN, relaxes AEC config
             runner.apply_live_volume(25)
             self.assertLess(mixer_state["TX LEFT ANA GAIN"], DEFAULT_ALSA_MAX_ANA_GAIN)
             self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 0)
+            self.assertEqual(mixer_state["RX LEFT DIG GAIN"], 15)
+            self.assertEqual(mixer_state["RX RIGHT DIG GAIN"], 15)
+            audio25 = json.loads(default_cfg.read_text(encoding="utf-8"))["audio"]
+            self.assertEqual(audio25["micDuckWhilePlaying"], 0.45)
+            self.assertEqual(audio25["gateTailMs"], 300)
 
             # 6) Stop restores original baseline
             runner.stop()
             self.assertEqual(mixer_state["DAC MUTE"], "off")
             self.assertEqual(mixer_state["TX LEFT ANA GAIN"], 49)
             self.assertEqual(mixer_state["TX LEFT DIG GAIN"], 15)
+            self.assertEqual(mixer_state["RX LEFT DIG GAIN"], 15)
+            self.assertEqual(mixer_state["RX RIGHT DIG GAIN"], 15)
+
+    def test_stop_auto_finishes_and_connect_timeout_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "cfg.json"
+            cfg.write_text(json.dumps({"foreground": {"taskPrompt": "You are Moku."}}), encoding="utf-8")
+
+            # A) Manual stop after >=2 turns auto-finishes session with metrics
+            ready_mock = root / "ready_mock.py"
+            ready_mock.write_text(
+                "import signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "print('[event] state=ready', flush=True)\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            state_a = MokuState(data_dir=root / "state_a")
+            runner_a = O5Runner(
+                state=state_a,
+                default_config=cfg,
+                default_log=root / "a.log",
+                command_override=[sys.executable, str(ready_mock)],
+                enable_alsa_live=False,
+            )
+            self.assertTrue(runner_a.start(mode="audio")["ok"])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and state_a.snapshot()["session_phase"] != "active":
+                time.sleep(0.05)
+            state_a.record_chat_turn("moku", "Hey there!")
+            state_a.record_chat_turn("moku", "Tell me about your coffee.")
+            stop_res = runner_a.stop()
+            self.assertTrue(stop_res["ok"])
+            self.assertTrue(stop_res["auto_finished"])
+            self.assertGreaterEqual(state_a.snapshot()["streak_days"], 1)
+
+            # B) Hung connecting process triggers connect_timeout_s cleanup & error message
+            hang_mock = root / "hang_mock.py"
+            hang_mock.write_text(
+                "import signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True: time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            state_b = MokuState(data_dir=root / "state_b")
+            runner_b = O5Runner(
+                state=state_b,
+                default_config=cfg,
+                default_log=root / "b.log",
+                command_override=[sys.executable, str(hang_mock)],
+                enable_alsa_live=False,
+                connect_timeout_s=0.35,
+            )
+            self.assertTrue(runner_b.start(mode="audio")["ok"])
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and state_b.snapshot()["mode"] == "session":
+                time.sleep(0.05)
+            snap_b = state_b.snapshot()
+            self.assertEqual(snap_b["mode"], "desk")
+            self.assertIn("连接超时", snap_b["phrase"])
+            self.assertFalse(runner_b.is_running())
 
 
 if __name__ == "__main__":

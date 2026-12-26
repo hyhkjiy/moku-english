@@ -315,8 +315,25 @@ class DeviceServerClient:
         except Exception:
             return None
 
-    def mark_mastered(self, card_id: str, mastered: bool = True) -> dict[str, Any] | None:
-        return self._post_or_queue(f"/api/flashcards/{card_id}/master", {"mastered": bool(mastered)})
+    def mark_mastered(
+        self,
+        card_id: str,
+        mastered: bool = True,
+        srs: bool = False,
+        review_stage: int | None = None,
+        next_review_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {"mastered": bool(mastered)}
+        if srs:
+            payload["srs"] = True
+        if review_stage is not None:
+            payload["review_stage"] = int(review_stage)
+        if next_review_at is not None:
+            payload["next_review_at"] = str(next_review_at)
+        return self._post_or_queue(f"/api/flashcards/{card_id}/master", payload)
+
+    def mark_archived(self, card_id: str, archived: bool = True) -> dict[str, Any] | None:
+        return self._post_or_queue(f"/api/flashcards/{card_id}/archive", {"archived": bool(archived)})
 
     def push_tip(
         self,
@@ -382,10 +399,13 @@ class DeviceServerClient:
         mode: str = "audio",
         missed_cards: list[dict[str, Any]] | None = None,
         session_key: str = "",
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         payload: dict[str, Any] = {"summary": summary, "mode": mode}
         if missed_cards:
             payload["missed_cards"] = missed_cards
         if session_key:
             payload["session_key"] = session_key
+        if isinstance(metrics, dict) and metrics:
+            payload["metrics"] = metrics
         return self._post_or_queue("/api/sessions/finish", payload)

@@ -127,6 +127,10 @@ def render_index_html() -> str:
   .err { color: var(--danger); font-size: 13px; margin-top: 8px; }
   details.debug-box { margin-top: 14px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; }
   details.debug-box summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+  details.debug-box.session-metrics { margin-top: 10px; background: var(--surface); padding: 8px 12px; border-radius: 8px; }
+  details.debug-box.session-metrics summary { font-size: 12px; }
+  .metrics-grid { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .metrics-grid strong { color: var(--ink); font-weight: 600; }
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(24, 25, 28, 0.42);
     display: none; align-items: center; justify-content: center; padding: 18px; z-index: 50;
@@ -203,9 +207,10 @@ def render_index_html() -> str:
 
     <div class="filter-bar">
       <div class="chip-group" id="filter-status">
-        <button type="button" class="chip active" data-status="all">全部状态</button>
+        <button type="button" class="chip active" data-status="all">活跃卡片</button>
         <button type="button" class="chip" data-status="pending">待复习</button>
         <button type="button" class="chip" data-status="mastered">已掌握</button>
+        <button type="button" class="chip" data-status="archived">已归档</button>
       </div>
       <div class="chip-group" id="filter-kind">
         <button type="button" class="chip active" data-kind="all">全部类型</button>
@@ -222,7 +227,7 @@ def render_index_html() -> str:
           <th style="width:23%;">单词 / 地道表达</th>
           <th style="width:24%;">中文解释</th>
           <th>聊天情境 / 原话</th>
-          <th style="width:176px;">操作</th>
+          <th style="width:220px;">操作</th>
         </tr>
       </thead>
       <tbody id="tips-body"></tbody>
@@ -393,8 +398,14 @@ function renderTipsTable() {
     return { label: "纠错", cls: "muted" };
   };
   const filtered = allTips.filter(t => {
-    if (statusFilter === "pending" && t.mastered) return false;
-    if (statusFilter === "mastered" && !t.mastered) return false;
+    const isArch = Boolean(t.archived);
+    if (statusFilter === "archived") {
+      if (!isArch) return false;
+    } else {
+      if (isArch) return false;
+      if (statusFilter === "pending" && t.mastered) return false;
+      if (statusFilter === "mastered" && !t.mastered) return false;
+    }
     if (kindFilter !== "all" && (t.kind || "chinglish") !== kindFilter) return false;
     return true;
   });
@@ -404,17 +415,19 @@ function renderTipsTable() {
   }
   $("#tips-body").innerHTML = filtered.map(t => {
     const km = kindMeta(t.kind || "chinglish");
+    const srsNote = (!t.archived && t.next_review_at && !t.is_due)
+      ? `<div class="muted" style="font-size:11px;margin-top:3px;">巩固 ${Math.min(3, Number(t.review_stage || 1))}/3 · ${esc(t.next_review_at)} 复查</div>`
+      : "";
     return `
     <tr>
       <td><span class="badge ${km.cls}">${km.label}</span></td>
-      <td><strong>${esc(t.term || t.native_way)}</strong></td>
+      <td><strong>${esc(t.term || t.native_way)}</strong>${srsNote}</td>
       <td>${esc(t.meaning_zh || t.reason)}</td>
       <td class="muted">${esc(t.context || t.user_said)}</td>
       <td>
         <div class="actions">
-          <button class="btn small ${t.mastered ? 'sage' : ''}" data-master="${esc(t.id)}" data-next="${t.mastered ? '0' : '1'}">
-            ${t.mastered ? '已掌握' : '掌握'}
-          </button>
+          ${t.archived ? '' : `<button class="btn small ${t.mastered ? 'sage' : ''}" data-master="${esc(t.id)}" data-next="${t.mastered ? '0' : '1'}">${t.mastered ? '已掌握' : '掌握'}</button>`}
+          <button class="btn small" data-archive="${esc(t.id)}" data-next-arch="${t.archived ? '0' : '1'}">${t.archived ? '取消归档' : '归档'}</button>
           <button class="btn small" data-edit="${esc(t.id)}">编辑</button>
           <button class="btn small danger" data-del="${esc(t.id)}">删除</button>
         </div>
@@ -433,6 +446,23 @@ function renderTipsTable() {
           body: JSON.stringify({ mastered: btn.dataset.next === "1" })
         });
         toast(btn.dataset.next === "1" ? "已标记掌握" : "已恢复复习");
+        await loadReviews();
+        window.scrollTo(0, sy);
+      } catch (e) { toast(e.message); btn.disabled = false; }
+    };
+  });
+
+  document.querySelectorAll("[data-archive]").forEach(btn => {
+    btn.onclick = async () => {
+      const sy = window.scrollY;
+      btn.disabled = true;
+      try {
+        const nextArch = btn.dataset.nextArch === "1";
+        await api(`/api/flashcards/${encodeURIComponent(btn.dataset.archive)}/archive`, {
+          method: "POST",
+          body: JSON.stringify({ archived: nextArch })
+        });
+        toast(nextArch ? "已归档词卡并移出待复习" : "已恢复到活跃词卡");
         await loadReviews();
         window.scrollTo(0, sy);
       } catch (e) { toast(e.message); btn.disabled = false; }
@@ -500,18 +530,61 @@ async function loadReviews() {
   allTips = data.tips || [];
   renderTipsTable();
 
+  const fmtDur = (sec) => {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (!s) return "";
+    return s >= 60 ? `${Math.floor(s / 60)}分${s % 60}秒` : `${s}秒`;
+  };
+  const modeLabel = (m) => (String(m || "").toLowerCase() === "omni" ? "拍物开聊" : "语伴闲聊");
+  const renderMetricsDebug = (m) => {
+    if (!m || typeof m !== "object" || !Object.keys(m).length) return "";
+    const turns = Number(m.turns_count || 0);
+    const inter = Number(m.interrupted_count || 0);
+    const interRate = turns > 0 ? `${Math.round((inter / turns) * 100)}%` : "0%";
+    const vCalls = Number(m.vision_calls || 0);
+    const vOk = Number(m.vision_ok || 0);
+    const vCache = Number(m.vision_cache_hits || 0);
+    const vAvg = Number(m.vision_avg_ms || 0);
+    const modelsObj = (m.vision_models && typeof m.vision_models === "object") ? m.vision_models : {};
+    const modelsText = Object.entries(modelsObj).map(([k, v]) => `${k} ×${v}`).join(" / ");
+    const items = [
+      `<span>口播轮次 <strong>${turns}</strong></span>`,
+      `<span>打断 <strong>${inter}</strong> (${interRate})</span>`,
+      `<span>捕获词卡 <strong>${Number(m.cards_captured || 0)}</strong></span>`,
+    ];
+    if (vCalls > 0) {
+      items.push(`<span>识图 <strong>${vOk}/${vCalls}</strong>（缓存命中 ${vCache}，均耗 ${vAvg}ms）</span>`);
+      if (modelsText) items.push(`<span>视觉模型 <strong>${esc(modelsText)}</strong></span>`);
+    }
+    return `
+      <details class="debug-box session-metrics">
+        <summary>运行账本（轮次 / 打断 / 视觉模型）</summary>
+        <div class="metrics-grid">${items.join("")}</div>
+      </details>
+    `;
+  };
+
   const sessions = data.sessions || [];
   $("#sessions-list").innerHTML = sessions.length
-    ? sessions.map(s => `
+    ? sessions.map(s => {
+      const m = (s.metrics && typeof s.metrics === "object") ? s.metrics : {};
+      const bizBits = [];
+      const durTxt = fmtDur(m.duration_s);
+      if (durTxt) bizBits.push(`时长 ${durTxt}`);
+      if (Number(m.cards_captured || 0) > 0) bizBits.push(`捕获 ${Number(m.cards_captured)} 张词卡`);
+      const bizLine = bizBits.length ? ` · ${bizBits.join(" · ")}` : "";
+      return `
       <div class="card session-item">
         <div class="row" style="justify-content:space-between;">
-          <div><span class="badge muted">${esc(s.mode)}</span> <strong style="margin-left:6px;">Session #${s.id}</strong></div>
-          <span class="muted">${esc(s.created_at)} · 连胜 ${s.streak_days} 天</span>
+          <div><span class="badge muted">${modeLabel(s.mode)}</span> <strong style="margin-left:6px;">Session #${s.id}</strong></div>
+          <span class="muted">${esc(s.created_at)} · 连胜 ${s.streak_days} 天${bizLine}</span>
         </div>
         <div style="margin-top:8px;">${esc(s.summary)}</div>
         ${s.llm_notes ? `<div class="muted" style="margin-top:8px;white-space:pre-wrap;border-top:1px solid var(--border);padding-top:8px;">${esc(s.llm_notes)}</div>` : ""}
+        ${renderMetricsDebug(m)}
       </div>
-    `).join("")
+    `;
+    }).join("")
     : '<div class="card muted">还没有会话记录，在板子上完成一次对话后会自动写入这里和 Obsidian vault。</div>';
 }
 

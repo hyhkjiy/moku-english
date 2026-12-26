@@ -13,7 +13,7 @@
 ┌─ 松果 CAM（MaixCAM2 1GB / Ubuntu 22.04）───────────────────────┐
 │  1. MaixPy Moku 全屏 App（640×480，原生 C++ libmoku3d.so 3D渲染）│
 │     • 工位：0 分贝桌宠（触控旋转/撸头/戳戳/熟睡降帧）+ 滑动闪卡   │
-│     • 居家：拉起 --headless，支持 8 工具表情/记词/调音/拍物识图  │
+│     • 居家：拉起 --headless，支持 9 工具表情/记词/归档/调音/拍物  │
 │        ▲                                                       │
 │        │ 本地状态桥 (127.0.0.1:18790)                           │
 │  2. o5-harness-rs --headless（零显示冲突，独立配置不碰系统文件） │
@@ -89,7 +89,7 @@ moku-english/
 │   └── build_device_frames.py  # 预合成到暖纸底并导出板端 PNG 序列帧 + 图标
 ├── device/
 │   ├── app/                    # MaixPy 全屏应用、C++ 3D 引擎、状态桥、按需识图、离线同步与 O5 生命周期
-│   ├── harness/                # 英语语伴人设、8 工具模板、安全合并脚本与本地取景进程
+│   ├── harness/                # 英语语伴人设、9 工具模板、安全合并脚本与本地取景进程
 │   └── deploy_mvp.sh           # 一键编译、烧录、配对与拉起脚本
 ├── server/                     # 零依赖 SQLite + Obsidian 导出 + Web 复习本
 ├── tools/moku_studio.py        # 本地浏览器 3D 实时预览与热编译调试台

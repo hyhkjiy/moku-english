@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import ssl
 import sys
 import threading
@@ -36,6 +37,22 @@ LIVE_MAX_AGE_S = 4.0
 MAX_SNAP_BYTES = 128 * 1024
 DEFAULT_VISION_TIMEOUT_S = 12.5
 SYSTEM_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+
+_FINE_FOCUS_RE = re.compile(
+    r"(?:\b(?:text|label|word|words|read|reading|title|brand|logo|ingredient|ingredients|price|number|numbers|"
+    r"date|detail|details|small|tiny|fine|screen|cover|writing|written|print|printed|font|menu|sign|letter|"
+    r"letters|code|barcode|qr|caption|packaging|nutrition|spec|specs|tag|stamp|serial|heading)\b|"
+    r"文字|字|标签|细节|成分|价格|标题|书名|牌子|品牌|内容|写着|上面写|屏幕|封面)",
+    re.IGNORECASE,
+)
+
+
+def focus_requires_fresh_describe(focus: str) -> bool:
+    """Return True when focus requests specific detail inspection that shouldn't reuse a generic focus='' cache."""
+    clean = " ".join(str(focus or "").split()).strip()
+    if not clean:
+        return False
+    return bool(_FINE_FOCUS_RE.search(clean))
 
 _BASE_PROMPT = (
     "You are the eyes of Moku, a friendly English-speaking desk pet. "
@@ -262,6 +279,7 @@ class VisionSnapshotService:
         snap_width: int = SNAP_WIDTH,
         snap_height: int = SNAP_HEIGHT,
         snap_quality: int = SNAP_QUALITY,
+        on_busy_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.latest_jpg_path = Path(latest_jpg_path) if latest_jpg_path is not None else CAM_LATEST_JPG_PATH
         self.pinned_jpg_path = Path(pinned_jpg_path) if pinned_jpg_path is not None else CAM_PINNED_JPG_PATH
@@ -270,6 +288,7 @@ class VisionSnapshotService:
         self.snap_width = int(snap_width)
         self.snap_height = int(snap_height)
         self.snap_quality = max(20, min(70, int(snap_quality)))
+        self._on_busy_change = on_busy_change
         self._http_client = _KeepAliveHTTPSClient()
         self._cache_lock = threading.Lock()
         self._pinned_job: dict[str, Any] | None = None
@@ -298,27 +317,39 @@ class VisionSnapshotService:
 
         threading.Thread(target=_warm, name="moku-vision-prewarm", daemon=True).start()
 
+    def _notify_busy(self, active: bool) -> None:
+        cb = self._on_busy_change
+        if cb is not None:
+            try:
+                cb(bool(active))
+            except Exception:
+                pass
+
     def _run_describe(self, raw: bytes, focus: str = "") -> tuple[str, str, int]:
         focus_clean = " ".join(str(focus or "").split()).strip()[:120]
         prompt = _BASE_PROMPT
         if focus_clean:
             prompt = f"{prompt} Focus especially on: {focus_clean}."
 
+        self._notify_busy(True)
         t0 = time.monotonic()
-        if self._describe_fn is not None:
-            out = self._describe_fn(raw, prompt)
-            if isinstance(out, tuple):
-                obs_raw, model_id = out[0], out[1]
+        try:
+            if self._describe_fn is not None:
+                out = self._describe_fn(raw, prompt)
+                if isinstance(out, tuple):
+                    obs_raw, model_id = out[0], out[1]
+                else:
+                    obs_raw, model_id = str(out), PRIMARY_VISION_MODEL
             else:
-                obs_raw, model_id = str(out), PRIMARY_VISION_MODEL
-        else:
-            obs_raw, model_id = _describe_via_map_demos(
-                raw,
-                prompt,
-                harness_dir=self.harness_dir,
-                http_client=self._http_client,
-                timeout_s=DEFAULT_VISION_TIMEOUT_S,
-            )
+                obs_raw, model_id = _describe_via_map_demos(
+                    raw,
+                    prompt,
+                    harness_dir=self.harness_dir,
+                    http_client=self._http_client,
+                    timeout_s=DEFAULT_VISION_TIMEOUT_S,
+                )
+        finally:
+            self._notify_busy(False)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         obs = " ".join(str(obs_raw or "").split()).strip()
         if len(obs) > 360:
@@ -434,7 +465,8 @@ class VisionSnapshotService:
                 "error": "Camera is still warming up; try again in a second.",
             }
 
-        if cached_job is not None:
+        bypass_for_focus = bool(cached_job is not None and focus_requires_fresh_describe(focus))
+        if cached_job is not None and not bypass_for_focus:
             if cached_job["done_ev"].wait(timeout=13.0) and cached_job.get("result") is not None:
                 obs, model_id, elapsed_ms = cached_job["result"]
                 return {
@@ -442,6 +474,7 @@ class VisionSnapshotService:
                     "observation": obs,
                     "source": source,
                     "cached": True,
+                    "focus_bypass": False,
                     "bytes": len(raw),
                     "resolution": f"{self.snap_width}x{self.snap_height}",
                     "quality": self.snap_quality,
@@ -459,6 +492,7 @@ class VisionSnapshotService:
             "observation": obs,
             "source": source,
             "cached": False,
+            "focus_bypass": bypass_for_focus,
             "bytes": len(raw),
             "resolution": f"{self.snap_width}x{self.snap_height}",
             "quality": self.snap_quality,

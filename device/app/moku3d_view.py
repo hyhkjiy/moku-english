@@ -514,6 +514,8 @@ class Moku3DController:
                 return (ST_WORKING, FX_NONE, omni_flag)
             if snap.get("speaking_active"):
                 return (ST_IDLE, FX_SPEAKING, omni_flag)
+            if snap.get("vision_busy"):
+                return (ST_IDLE, FX_CURIOUS, omni_flag)
             if is_omni_session:
                 return (ST_LISTENING, FX_VIDEO_CALL, FLAG_HOLD_TABLET)
             return (ST_LISTENING, FX_NONE, 0)

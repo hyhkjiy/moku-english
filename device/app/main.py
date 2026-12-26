@@ -52,6 +52,9 @@ RECT_TABLET = (304, 56, 232, 182)
 CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H = 320, 72, 200, 150
 CAM_PREVIEW_PATH = Path(os.environ.get("MOKU_CAM_PREVIEW_PATH", "/tmp/moku_cam_preview.rgb"))
 CAM_PREVIEW_BYTES = CAM_VIEW_W * CAM_VIEW_H * 3
+AMBIENT_CARD_INTERVAL_S = float(os.environ.get("MOKU_AMBIENT_CARD_S", "480"))
+AMBIENT_CARD_INITIAL_DELAY_S = float(os.environ.get("MOKU_AMBIENT_INITIAL_S", "8"))
+BACKLIGHT_DIM_AFTER_S = float(os.environ.get("MOKU_DIM_AFTER_S", "300"))
 
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 BUSY_FILE = Path("/maixapp/modelbest/run/busy")
@@ -62,6 +65,7 @@ DEFAULT_DATA_DIR = Path(os.environ.get("MOKU_DATA_DIR", "/root/.config/moku_engl
 # Hit regions (x, y, w, h)
 RECT_EXIT = (560, 6, 68, 34)
 RECT_BACK = (548, 6, 80, 34)
+RECT_BTN_ARCHIVE = (452, 6, 86, 34)
 RECT_CTRL_PILL_DESK = (388, 6, 164, 34)
 RECT_CTRL_PILL_SESSION = (452, 6, 164, 34)
 RECT_SPRITE = (SPRITE_X, SPRITE_Y, SPRITE_SIZE, SPRITE_SIZE)
@@ -537,6 +541,79 @@ class CardSwipeController:
             self.vel_x = 0.0
         return self.offset_x
 
+    def is_animating(self) -> bool:
+        return bool(self.dragging or abs(self.offset_x) >= 1.5 or abs(self.vel_x) >= 25.0)
+
+
+class BacklightController:
+    """Safe sysfs LCD backlight auto-dimmer during extended desk sleep; no-op if unavailable."""
+
+    def __init__(
+        self,
+        backlight_root: Path | None = None,
+        dim_after_s: float = BACKLIGHT_DIM_AFTER_S,
+        dim_ratio: float = 0.2,
+    ) -> None:
+        self._dim_after_s = max(5.0, float(dim_after_s))
+        self._dim_ratio = max(0.05, min(0.8, float(dim_ratio)))
+        self._brightness_path: Path | None = None
+        self._max_brightness: int | None = None
+        self._orig_brightness: int | None = None
+        self._sleep_since: float | None = None
+        self.dimmed = False
+
+        root = backlight_root if backlight_root is not None else Path("/sys/class/backlight")
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                b_path = entry / "brightness"
+                m_path = entry / "max_brightness"
+                if b_path.is_file() and m_path.is_file():
+                    try:
+                        mx = int(m_path.read_text(encoding="utf-8").strip())
+                        _ = int(b_path.read_text(encoding="utf-8").strip())
+                        if mx > 0:
+                            self._brightness_path = b_path
+                            self._max_brightness = mx
+                            break
+                    except (OSError, ValueError):
+                        continue
+
+    @property
+    def available(self) -> bool:
+        return self._brightness_path is not None
+
+    def update(self, sleeping: bool, now: float) -> bool:
+        if not self.available:
+            return False
+        if not sleeping:
+            self._sleep_since = None
+            if self.dimmed:
+                self.restore()
+            return False
+        if self._sleep_since is None:
+            self._sleep_since = now
+            return self.dimmed
+        if not self.dimmed and (now - self._sleep_since) >= self._dim_after_s:
+            try:
+                cur = int(self._brightness_path.read_text(encoding="utf-8").strip())
+                if cur > 1:
+                    self._orig_brightness = cur
+                    target = max(1, min(cur - 1, int(round(cur * self._dim_ratio))))
+                    self._brightness_path.write_text(str(target), encoding="utf-8")
+                    self.dimmed = True
+            except (OSError, ValueError):
+                pass
+        return self.dimmed
+
+    def restore(self) -> None:
+        self._sleep_since = None
+        if self.dimmed and self._brightness_path is not None and self._orig_brightness is not None:
+            try:
+                self._brightness_path.write_text(str(self._orig_brightness), encoding="utf-8")
+            except OSError:
+                pass
+        self.dimmed = False
+
 
 class MokuDeviceApp:
     def __init__(self) -> None:
@@ -559,7 +636,7 @@ class MokuDeviceApp:
             server_client=self.server_client,
             initial_volume=init_vol,
         )
-        self.vision_service = VisionSnapshotService()
+        self.vision_service = VisionSnapshotService(on_busy_change=self.state.set_vision_busy)
         self.o5_runner = O5Runner(
             state=self.state,
             default_config=Path(self.server_client.o5_config_path),
@@ -620,6 +697,11 @@ class MokuDeviceApp:
         self._card_img_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._card_toast_text = ""
         self._card_toast_until = 0.0
+        self._backlight = BacklightController(dim_after_s=BACKLIGHT_DIM_AFTER_S)
+        self._ambient_card_id = ""
+        self._ambient_card_step = 0
+        self._ambient_card_rotated_at = 0.0
+        self._ambient_desk_since = time.monotonic()
 
     def _request_stop(self, _signum=None, _frame=None) -> None:
         self._stop_requested = True
@@ -696,6 +778,8 @@ class MokuDeviceApp:
         if mode == "flashcard":
             if in_rect(x, y, RECT_BACK):
                 return "back"
+            if in_rect(x, y, RECT_BTN_ARCHIVE):
+                return "archive"
             if in_rect(x, y, RECT_BTN_CHAT_CARD):
                 return "chat_card"
             if in_rect(x, y, RECT_BTN_MASTER):
@@ -712,8 +796,10 @@ class MokuDeviceApp:
             return "audio"
         if in_rect(x, y, RECT_BTN_OMNI):
             return "omni"
-        if in_rect(x, y, RECT_BTN_CARD) or in_rect(x, y, RECT_BUBBLE):
+        if in_rect(x, y, RECT_BTN_CARD):
             return "open_card"
+        if in_rect(x, y, RECT_BUBBLE):
+            return "open_ambient_card"
         return None
 
     def _handle_button_release(self, btn: str | None) -> bool:
@@ -749,6 +835,11 @@ class MokuDeviceApp:
         elif btn == "open_card":
             self._card_swipe.reset()
             self.state.set_mode("flashcard")
+        elif btn == "open_ambient_card":
+            self._card_swipe.reset()
+            if self._ambient_card_id:
+                self.state.focus_flashcard(self._ambient_card_id)
+            self.state.set_mode("flashcard")
         elif btn == "next":
             card = self.state.next_flashcard()
             if int(card.get("total") or 0) > 1:
@@ -763,12 +854,31 @@ class MokuDeviceApp:
                 now_m = time.monotonic()
                 self._card_swipe.animate_step(1, now_m)
                 rem = int(res.get("pending_count") or 0)
-                self._card_toast_text = f"已记住！剩余 {rem} 张"
-                self._card_toast_until = now_m + 1.6
+                if res.get("graduated"):
+                    self._card_toast_text = f"彻底掌握！剩余 {rem} 张"
+                elif int(res.get("interval_days") or 0) > 0:
+                    self._card_toast_text = f"记住了！{int(res['interval_days'])}天后复查 · 剩余 {rem} 张"
+                else:
+                    self._card_toast_text = f"已记住！剩余 {rem} 张"
+                self._card_toast_until = now_m + 1.8
+        elif btn == "archive":
+            res = self.state.archive_current_flashcard()
+            if res.get("ok"):
+                if res.get("deck_empty"):
+                    self._card_swipe.reset()
+                    self._card_toast_text = ""
+                    self._card_toast_until = 0.0
+                else:
+                    now_m = time.monotonic()
+                    self._card_swipe.animate_step(1, now_m)
+                    rem = int(res.get("remaining_cards") or 0)
+                    self._card_toast_text = f"已归档 · 剩余 {rem} 张"
+                    self._card_toast_until = now_m + 1.8
         elif btn == "chat_card":
             self._card_swipe.reset()
             card = self.state.current_flashcard()
-            self.o5_runner.start(mode="audio", practice_card=card)
+            if card.get("id"):
+                self.o5_runner.start(mode="audio", practice_card=card)
         elif btn == "audio":
             self.o5_runner.start(mode="audio", practice_card=None)
         elif btn == "omni":
@@ -807,10 +917,11 @@ class MokuDeviceApp:
         ty = y + (h - th) // 2 - 2
         _draw_centered_text(self.canvas, self.image, x + w // 2, ty, label, fg, scale)
 
-    def _draw_bubble(self, phrase: str) -> None:
+    def _draw_bubble(self, phrase: str, pressed: bool = False) -> None:
         c = self.c
         canvas = self.canvas
-        _draw_box(canvas, RECT_BUBBLE, c["surface"], border=c["border"], border_w=2)
+        fill = c["surface_press"] if pressed else c["surface"]
+        _draw_box(canvas, RECT_BUBBLE, fill, border=c["border"], border_w=2)
         bx, by, bw, bh = RECT_BUBBLE
         max_tw = bw - 36
         chosen_scale = 0.56
@@ -965,14 +1076,36 @@ class MokuDeviceApp:
         # 3D Liquid Moku (or fallback PNG sprite)
         self._draw_moku_stage(snap, now)
 
-        # Phrase bubble (reflect 24h/48h flame decay when showing default idle copy)
+        # Phrase bubble (reflect 24h/48h flame decay or silent 0dB ambient due-card breathing)
         desk_phrase = snap["phrase"] or ""
         if desk_phrase == "Tap for a quick flashcard":
             if fstatus == "melting":
                 desk_phrase = "Feed me English!"
+                self._ambient_card_id = ""
             elif fstatus == "dim":
                 desk_phrase = "Miss our chat..."
-        self._draw_bubble(desk_phrase)
+                self._ambient_card_id = ""
+            elif (now - self._ambient_desk_since) >= AMBIENT_CARD_INITIAL_DELAY_S:
+                if self._ambient_card_rotated_at <= 0.0:
+                    self._ambient_card_rotated_at = now
+                elif AMBIENT_CARD_INTERVAL_S > 0 and (now - self._ambient_card_rotated_at) >= AMBIENT_CARD_INTERVAL_S:
+                    self._ambient_card_step += 1
+                    self._ambient_card_rotated_at = now
+                ambient = self.state.pick_ambient_card(self._ambient_card_step)
+                if ambient is not None:
+                    self._ambient_card_id = str(ambient.get("id") or "")
+                    term = str(ambient.get("term") or ambient.get("native") or "").strip()
+                    zh = str(ambient.get("meaning_zh") or ambient.get("tip") or "").strip()
+                    if len(zh) > 22:
+                        zh = zh[:21].rstrip() + "…"
+                    desk_phrase = f"{term} · {zh}" if (term and zh) else (term or desk_phrase)
+                else:
+                    self._ambient_card_id = ""
+            else:
+                self._ambient_card_id = ""
+        else:
+            self._ambient_card_id = ""
+        self._draw_bubble(desk_phrase, pressed=(self._pressed_btn == "open_ambient_card"))
 
         # Bottom action buttons
         audio_fill = c["charcoal_press"] if self._pressed_btn == "audio" else c["charcoal"]
@@ -1038,6 +1171,7 @@ class MokuDeviceApp:
 
         snap_elapsed = now - self._cam_snap_flash_at
         show_snap_badge = (0.0 <= snap_elapsed < 3.5) and bool(self._cam_snap_badge_text)
+        vision_busy = bool(snap.get("vision_busy"))
 
         # Inner live camera viewport
         cam_img = self._load_cam_preview()
@@ -1045,7 +1179,16 @@ class MokuDeviceApp:
             canvas.draw_image(CAM_VIEW_X, CAM_VIEW_Y, cam_img)
             if 0.0 <= snap_elapsed < 0.25:
                 canvas.draw_rect(CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H, c["white"], thickness=3)
-            if show_snap_badge:
+            elif vision_busy:
+                canvas.draw_rect(CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H, c["flame"], thickness=2)
+            if vision_busy:
+                dots = "." * (1 + (int(now * 3) % 3))
+                busy_txt = f"识别中{dots}"
+                tw_b, _ = _text_size(self.image, busy_txt, 0.44)
+                bw_b = max(68, tw_b + 14)
+                canvas.draw_rect(CAM_VIEW_X + 6, CAM_VIEW_Y + 6, bw_b, 18, c["flame"], thickness=-1)
+                canvas.draw_string(CAM_VIEW_X + 13, CAM_VIEW_Y + 7, busy_txt, c["white"], scale=0.44, wrap=False)
+            elif show_snap_badge:
                 badge_bg = c["sage"] if self._cam_snap_badge_kind == "ai" else c["flame"]
                 tw_b, _ = _text_size(self.image, self._cam_snap_badge_text, 0.44)
                 bw_b = max(58, tw_b + 14)
@@ -1061,8 +1204,8 @@ class MokuDeviceApp:
             _draw_box(canvas, (CAM_VIEW_X, CAM_VIEW_Y, CAM_VIEW_W, CAM_VIEW_H), slate, border=c["ink"], border_w=1)
             ring_r = 14 + int(3 * (1 + (int(now * 4) % 2)))
             canvas.draw_circle(CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 58, ring_r, c["flame"], thickness=2)
-            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 90, "镜头启动中...", c["white"], 0.56)
-            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 114, "Camera ready soon", c["muted"], 0.44)
+            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 90, "识别中..." if vision_busy else "镜头启动中...", c["white"], 0.56)
+            _draw_centered_text(canvas, self.image, CAM_VIEW_X + CAM_VIEW_W // 2, CAM_VIEW_Y + 114, "Analyzing snapshot" if vision_busy else "Camera ready soon", c["muted"], 0.44)
 
     def _draw_sparkle(self, cx: int, cy: int, r: int, color, core_color=None) -> None:
         if r <= 1:
@@ -1345,6 +1488,9 @@ class MokuDeviceApp:
             card.get("native"),
             card.get("tip"),
             bool(card.get("mastered")),
+            int(card.get("review_stage") or 0),
+            str(card.get("next_review_at") or ""),
+            bool(card.get("is_due", True)),
             int(card.get("total") or 0),
         )
         if key in self._card_img_cache:
@@ -1421,7 +1567,15 @@ class MokuDeviceApp:
                 _draw_centered_text(surf, self.image, center_x, ty, line, c["muted"], 0.64)
                 ty += 23
 
-        hint = "◂ 左右滑动切换卡片 ▸" if int(card.get("total") or 0) > 1 else "点下方「聊这个」和 Moku 练习"
+        r_stage = int(card.get("review_stage") or 0)
+        next_rev = str(card.get("next_review_at") or "")
+        is_due = bool(card.get("is_due", True))
+        if next_rev and not is_due:
+            hint = f"巩固中 ({r_stage}/3) · {next_rev} 复查"
+        elif r_stage > 0 and is_due:
+            hint = f"复习第 {r_stage}/3 轮 · ◂ 左右滑动切换 ▸" if int(card.get("total") or 0) > 1 else f"复习第 {r_stage}/3 轮 · 点「聊这个」练习"
+        else:
+            hint = "◂ 左右滑动切换卡片 ▸" if int(card.get("total") or 0) > 1 else "点下方「聊这个」和 Moku 练习"
         _draw_centered_text(surf, self.image, center_x, ch - 28, hint, c["muted"], 0.48)
 
         self._card_img_cache[key] = surf
@@ -1448,35 +1602,45 @@ class MokuDeviceApp:
         canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
 
         card = self.state.current_flashcard()
+        total = int(card.get("total") or 0)
         canvas.draw_circle(24, 23, 7, c["flame"], thickness=-1)
-        header = f"闪卡 {card['index']}/{card['total']}   已掌握 {card['mastered_count']}"
-        canvas.draw_string(38, 12, header, c["ink"], scale=0.62, wrap=False)
+        header = f"闪卡 {card['index']}/{total}   已掌握 {card['mastered_count']}"
+        canvas.draw_string(38, 12, header, c["ink"], scale=0.60, wrap=False)
+
+        if total > 0:
+            arch_fill = c["surface_press"] if self._pressed_btn == "archive" else c["surface"]
+            self._draw_button(RECT_BTN_ARCHIVE, "归档", arch_fill, c["muted"], border=c["border"], scale=0.56)
 
         back_fill = c["surface_press"] if self._pressed_btn == "back" else c["surface"]
         self._draw_button(RECT_BACK, "返回", back_fill, c["ink"], border=c["border"], scale=0.58)
 
-        cx, cy, cw, _ = RECT_CARD_BOX
+        cx, cy, cw, ch = RECT_CARD_BOX
         cur_now = time.monotonic() if now is None else now
         offset_x = int(round(self._card_swipe.tick(cur_now)))
-        total = int(card.get("total") or 0)
 
-        if total > 1:
-            left_x = cx + offset_x - CARD_STRIDE
-            if left_x + cw > 0 and left_x < W:
-                self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(-1)), left_x, cy)
-            right_x = cx + offset_x + CARD_STRIDE
-            if right_x + cw > 0 and right_x < W:
-                self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(1)), right_x, cy)
+        if total == 0:
+            _draw_box(canvas, RECT_CARD_BOX, c["card"], border=c["border"], border_w=2)
+            _draw_centered_text(canvas, self.image, cx + cw // 2, cy + 122, "当前闪卡已全部归档", c["ink"], 0.84)
+            _draw_centered_text(canvas, self.image, cx + cw // 2, cy + 174, "和 Moku 聊几句就会自动收集新词卡", c["muted"], 0.58)
+        else:
+            if total > 1:
+                left_x = cx + offset_x - CARD_STRIDE
+                if left_x + cw > 0 and left_x < W:
+                    self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(-1)), left_x, cy)
+                right_x = cx + offset_x + CARD_STRIDE
+                if right_x + cw > 0 and right_x < W:
+                    self._blit_card_clipped(self._render_card_surface(self.state.peek_flashcard(1)), right_x, cy)
 
-        cur_x = cx + offset_x
-        if cur_x + cw > 0 and cur_x < W:
-            self._blit_card_clipped(self._render_card_surface(card), cur_x, cy)
+            cur_x = cx + offset_x
+            if cur_x + cw > 0 and cur_x < W:
+                self._blit_card_clipped(self._render_card_surface(card), cur_x, cy)
 
         if self._card_toast_text and cur_now < self._card_toast_until:
             tw_t, _ = _text_size(self.image, self._card_toast_text, 0.56)
             bw_t = min(W - 40, max(168, tw_t + 32))
             bx_t = (W - bw_t) // 2
-            _draw_box(canvas, (bx_t, cy + 12, bw_t, 34), c["sage"], border=c["ink"], border_w=2)
+            toast_bg = c["charcoal"] if self._card_toast_text.startswith("已归档") else c["sage"]
+            _draw_box(canvas, (bx_t, cy + 12, bw_t, 34), toast_bg, border=c["ink"], border_w=2)
             _draw_centered_text(canvas, self.image, W // 2, cy + 18, self._card_toast_text, c["white"], 0.56)
 
         chat_fill = c["flame_press"] if self._pressed_btn == "chat_card" else c["flame"]
@@ -1536,6 +1700,9 @@ class MokuDeviceApp:
                 mode_cur = snap_cur["mode"]
                 if self._prev_mode == "session" and mode_cur != "session":
                     self._sync_wakeup.set()
+                if mode_cur == "desk" and self._prev_mode != "desk":
+                    self._ambient_desk_since = t0
+                    self._ambient_card_rotated_at = 0.0
                 self._prev_mode = mode_cur
                 ctrl_open = bool(snap_cur.get("controls_open", False))
                 on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
@@ -1551,7 +1718,9 @@ class MokuDeviceApp:
                 else:
                     stage_rect = RECT_STAGE
 
+                state_mutated = False
                 if pressed:
+                    self._backlight.restore()
                     if not self._was_pressed:
                         self._was_pressed = True
                         self._press_pos = (x, y)
@@ -1604,9 +1773,11 @@ class MokuDeviceApp:
                         if step > 0:
                             self.state.next_flashcard()
                             self.moku3d.note_activity(t0)
+                            state_mutated = True
                         elif step < 0:
                             self.state.prev_flashcard()
                             self.moku3d.note_activity(t0)
+                            state_mutated = True
                     else:
                         btn = self._pressed_btn
                         self._pressed_btn = None
@@ -1614,8 +1785,9 @@ class MokuDeviceApp:
                             self.moku3d.note_activity(t0)
                             if self._handle_button_release(btn):
                                 break
+                            state_mutated = True
 
-                snap = self.state.snapshot()
+                snap = self.state.snapshot() if state_mutated else snap_cur
                 if snap.get("controls_open"):
                     self._render_controls(snap)
                 elif snap["mode"] == "flashcard":
@@ -1635,15 +1807,29 @@ class MokuDeviceApp:
                     fps_win_start = now
                     fps_win_frames = 0
 
-                if snap.get("mode") == "session":
-                    frame_dt = 0.075 if snap.get("session_mode") == "omni" else 0.055
-                elif (
+                is_desk_sleeping = (
                     snap.get("mode") == "desk"
                     and not snap.get("controls_open")
                     and not pressed
                     and self.moku3d.available
                     and self.moku3d._last_state == ST_SLEEPING
+                )
+                self._backlight.update(sleeping=is_desk_sleeping, now=now)
+
+                if snap.get("mode") == "session":
+                    frame_dt = 0.075 if snap.get("session_mode") == "omni" else 0.055
+                elif snap.get("controls_open") and not pressed:
+                    # Static settings overlay: drop to ~8 FPS to cut idle CPU heat
+                    frame_dt = 0.125
+                elif (
+                    snap.get("mode") == "flashcard"
+                    and not pressed
+                    and not self._card_swipe.is_animating()
+                    and not (self._card_toast_text and now < self._card_toast_until)
                 ):
+                    # Static flashcard page when idle: ~8 FPS
+                    frame_dt = 0.125
+                elif is_desk_sleeping:
                     # Drop to ~8 FPS while sleeping/melting on desk to cut idle CPU heat
                     frame_dt = 0.125
                 else:
@@ -1656,6 +1842,7 @@ class MokuDeviceApp:
             traceback.print_exc()
             return 1
         finally:
+            self._backlight.restore()
             self._stop_event.set()
             self._sync_wakeup.set()
             self.o5_runner.stop()

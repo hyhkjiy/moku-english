@@ -108,6 +108,32 @@
     "timeoutSeconds": 5
   },
   {
+    "name": "archive_flashcard",
+    "description": "Archive (or unarchive) a flashcard by English term/phrase or the currently practiced card so it is tucked away from the active review deck. ONLY call when the user asks IN ENGLISH (e.g. 'archive this card', 'archive pick-me-up', 'unarchive decaf'). If they ask in Chinese, react angry and teach them the English phrase first.",
+    "url": "http://127.0.0.1:18790/tools/archive_flashcard",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "term": {
+          "type": "string",
+          "description": "Optional English word/phrase or keyword to match. Leave empty when archiving the card currently practiced in [CARD_PRACTICE]."
+        },
+        "card_id": {
+          "type": "string",
+          "description": "Optional exact card id if known."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["archive", "unarchive"],
+          "description": "Default 'archive'. Use 'unarchive' to restore an archived card."
+        }
+      }
+    },
+    "foreground": true,
+    "background": false,
+    "timeoutSeconds": 4
+  },
+  {
     "name": "get_recent_chats",
     "description": "Query recent date-archived chat logs on demand to recall an earlier conversation topic, sentence, or context.",
     "url": "http://127.0.0.1:18790/tools/get_recent_chats",

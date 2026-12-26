@@ -277,6 +277,10 @@ class TestMoku3DEngine(unittest.TestCase):
         p_wrk = ctrl.build_params({**omni_snap, "working_active": True}, now=t0 + 80.5)
         self.assertEqual(p_wrk.state, ST_WORKING)
         self.assertTrue(p_wrk.flags & FLAG_HOLD_TABLET)
+        p_vis = ctrl.build_params({**omni_snap, "vision_busy": True}, now=t0 + 81.0)
+        self.assertEqual(p_vis.state, ST_IDLE)
+        self.assertEqual(p_vis.mood_fx, FX_CURIOUS)
+        self.assertTrue(p_vis.flags & FLAG_HOLD_TABLET)
 
     def test_flame_decay_dim_melting_and_poke_wake(self) -> None:
         self.assertLess(streak_flame_scale(0, "melting"), streak_flame_scale(0, "dim"))

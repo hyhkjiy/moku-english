@@ -205,6 +205,20 @@ class MokuStore:
                 self._conn.execute("ALTER TABLE tips ADD COLUMN kind TEXT DEFAULT 'chinglish'")
             if "source_session" not in cols:
                 self._conn.execute("ALTER TABLE tips ADD COLUMN source_session TEXT DEFAULT ''")
+            if "archived" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN archived INTEGER DEFAULT 0")
+            if "archived_at" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN archived_at TEXT DEFAULT ''")
+            if "review_stage" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN review_stage INTEGER DEFAULT 0")
+            if "next_review_at" not in cols:
+                self._conn.execute("ALTER TABLE tips ADD COLUMN next_review_at TEXT DEFAULT ''")
+            sess_cols = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "metrics_json" not in sess_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN metrics_json TEXT DEFAULT '{}'")
             self._conn.commit()
 
     def _seed_if_empty(self) -> None:
@@ -270,12 +284,30 @@ class MokuStore:
             "last_practice_at": last_at,
         }
 
-    def _row_to_tip(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_tip(self, row: sqlite3.Row, today: dt.date | None = None) -> dict[str, Any]:
         keys = row.keys()
         kind = str(row["kind"] if "kind" in keys and row["kind"] else "chinglish")
         if kind not in ("vocab", "stuck", "chinglish"):
             kind = "chinglish"
         source_session = str(row["source_session"] if "source_session" in keys and row["source_session"] else "")
+        archived = bool(row["archived"]) if "archived" in keys and row["archived"] else False
+        archived_at = str(row["archived_at"] if "archived_at" in keys and row["archived_at"] else "")
+        review_stage = max(0, int(row["review_stage"] if "review_stage" in keys and row["review_stage"] is not None else 0))
+        next_review_at = str(row["next_review_at"] if "next_review_at" in keys and row["next_review_at"] else "").strip()
+        today_str = (today or dt.date.today()).isoformat()
+        raw_mastered = bool(row["mastered"])
+        if archived:
+            is_due = False
+            eff_mastered = raw_mastered
+        elif raw_mastered and not next_review_at:
+            is_due = False
+            eff_mastered = True
+        elif next_review_at:
+            is_due = today_str >= next_review_at
+            eff_mastered = not is_due
+        else:
+            is_due = True
+            eff_mastered = False
         return {
             "id": row["id"],
             "kind": kind,
@@ -289,7 +321,12 @@ class MokuStore:
             "native": row["native_way"],
             "reason": row["reason"],
             "tip": row["reason"],
-            "mastered": bool(row["mastered"]),
+            "review_stage": review_stage,
+            "next_review_at": next_review_at,
+            "is_due": is_due,
+            "mastered": eff_mastered,
+            "archived": archived,
+            "archived_at": archived_at,
             "created_at": row["created_at"],
             "mastered_at": row["mastered_at"],
         }
@@ -322,7 +359,53 @@ class MokuStore:
             "created_at": row["created_at"],
         }
 
+    def _sanitize_session_metrics(self, raw: Any) -> dict[str, Any]:
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        out: dict[str, Any] = {}
+        try:
+            out["duration_s"] = round(max(0.0, float(raw.get("duration_s") or 0.0)), 1)
+        except (TypeError, ValueError):
+            out["duration_s"] = 0.0
+        for key in (
+            "turns_count",
+            "interrupted_count",
+            "cards_captured",
+            "vision_calls",
+            "vision_ok",
+            "vision_cache_hits",
+            "vision_avg_ms",
+        ):
+            try:
+                out[key] = max(0, int(raw.get(key) or 0))
+            except (TypeError, ValueError):
+                out[key] = 0
+        models_clean: dict[str, int] = {}
+        models_raw = raw.get("vision_models")
+        if isinstance(models_raw, dict):
+            for k, v in list(models_raw.items())[:8]:
+                mk = _clean_text(str(k), max_len=64)
+                if not mk:
+                    continue
+                try:
+                    cnt = max(0, int(v))
+                except (TypeError, ValueError):
+                    cnt = 0
+                if cnt > 0:
+                    models_clean[mk] = cnt
+        out["vision_models"] = models_clean
+        return out
+
     def _row_to_session(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        metrics: dict[str, Any] = {}
+        if "metrics_json" in keys and row["metrics_json"]:
+            try:
+                parsed = json.loads(str(row["metrics_json"]))
+                if isinstance(parsed, dict) and parsed:
+                    metrics = self._sanitize_session_metrics(parsed)
+            except Exception:
+                metrics = {}
         return {
             "id": row["id"],
             "mode": row["mode"],
@@ -330,6 +413,7 @@ class MokuStore:
             "review_md_path": row["review_md_path"],
             "llm_notes": row["llm_notes"],
             "streak_days": int(row["streak_days"]),
+            "metrics": metrics,
             "created_at": row["created_at"],
         }
 
@@ -361,8 +445,17 @@ class MokuStore:
         path = self.vault_dir / "chinglish-notebook.md"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM tips ORDER BY mastered ASC, (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC, created_at DESC"
+                """
+                SELECT * FROM tips
+                ORDER BY
+                    COALESCE(archived, 0) ASC,
+                    mastered ASC,
+                    (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
+                    created_at DESC
+                """
             ).fetchall()
+            active_rows = [r for r in rows if not (r["archived"] if "archived" in r.keys() else 0)]
+            archived_rows = [r for r in rows if (r["archived"] if "archived" in r.keys() else 0)]
             summary = self._streak_summary_locked()
             streak = summary["streak_days"]
             total_days = summary["total_practice_days"]
@@ -373,6 +466,7 @@ class MokuStore:
                 f"streak_days: {streak}",
                 f"total_practice_days: {total_days}",
                 f"total_tips: {len(rows)}",
+                f"archived_tips: {len(archived_rows)}",
                 "---",
                 "",
                 "# Moku English — 聊天生词与纠错本",
@@ -380,13 +474,37 @@ class MokuStore:
                 "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
                 "|---|---|---|---|---|",
             ]
-            for r in rows:
+            today_str = dt.date.today().isoformat()
+            for r in active_rows:
                 keys = r.keys()
                 kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
-                status = "已掌握" if r["mastered"] else "待复习"
+                nxt_rev = str(r["next_review_at"] if "next_review_at" in keys and r["next_review_at"] else "").strip()
+                stg = max(0, int(r["review_stage"] if "review_stage" in keys and r["review_stage"] is not None else 0))
+                if r["mastered"] and not nxt_rev:
+                    status = "已掌握"
+                elif nxt_rev and today_str < nxt_rev:
+                    status = f"巩固中({min(3, stg)}/3 · {nxt_rev})"
+                else:
+                    status = "待复习"
                 lines.append(
                     f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
                 )
+            if archived_rows:
+                lines.extend(
+                    [
+                        "",
+                        "## 已归档",
+                        "",
+                        "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
+                        "|---|---|---|---|---|",
+                    ]
+                )
+                for r in archived_rows:
+                    keys = r.keys()
+                    kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
+                    lines.append(
+                        f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | 已归档 |"
+                    )
             lines.append("")
             tmp = path.with_suffix(".tmp")
             tmp.write_text("\n".join(lines), encoding="utf-8")
@@ -475,8 +593,20 @@ class MokuStore:
     def health(self) -> dict[str, Any]:
         with self._lock:
             summary = self._streak_summary_locked()
+            today_str = dt.date.today().isoformat()
             total_tips = self._conn.execute("SELECT COUNT(*) FROM tips").fetchone()[0]
-            pending_tips = self._conn.execute("SELECT COUNT(*) FROM tips WHERE mastered = 0").fetchone()[0]
+            pending_tips = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM tips
+                WHERE COALESCE(archived, 0) = 0
+                  AND mastered = 0
+                  AND (COALESCE(next_review_at, '') = '' OR next_review_at <= ?)
+                """,
+                (today_str,),
+            ).fetchone()[0]
+            archived_tips = self._conn.execute(
+                "SELECT COUNT(*) FROM tips WHERE COALESCE(archived, 0) = 1"
+            ).fetchone()[0]
             sessions_count = self._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             return {
                 "ok": True,
@@ -486,6 +616,7 @@ class MokuStore:
                 "last_practice_at": summary["last_practice_at"],
                 "total_tips": total_tips,
                 "pending_cards": pending_tips,
+                "archived_cards": archived_tips,
                 "sessions_count": sessions_count,
             }
 
@@ -546,12 +677,23 @@ class MokuStore:
         alts = [alt_titles[(opener_idx + k) % len(alt_titles)] for k in range(min(2, len(alt_titles)))]
         return self._row_to_topic(chosen), alts, vibe
 
-    def get_mission(self) -> dict[str, Any]:
+    def get_mission(self, today: dt.date | None = None) -> dict[str, Any]:
         with self._lock:
             topic, alt_topics, opener_vibe = self._rotate_topic_locked()
             summary = self._streak_summary_locked()
+            today_str = (today or dt.date.today()).isoformat()
             pending_rows = self._conn.execute(
-                "SELECT * FROM tips WHERE mastered = 0 ORDER BY created_at DESC"
+                """
+                SELECT * FROM tips
+                WHERE COALESCE(archived, 0) = 0
+                  AND mastered = 0
+                  AND (COALESCE(next_review_at, '') = '' OR next_review_at <= ?)
+                ORDER BY
+                    (CASE WHEN COALESCE(next_review_at, '') != '' AND next_review_at <= ? THEN 0 ELSE 1 END) ASC,
+                    (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
+                    created_at DESC
+                """,
+                (today_str, today_str),
             ).fetchall()
             review = [
                 {
@@ -581,6 +723,7 @@ class MokuStore:
                 """
                 SELECT * FROM tips
                 ORDER BY
+                    COALESCE(archived, 0) ASC,
                     mastered ASC,
                     (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
                     created_at DESC
@@ -588,7 +731,66 @@ class MokuStore:
             ).fetchall()
             return [self._row_to_tip(r) for r in rows]
 
-    def set_flashcard_mastered(self, card_id: str, mastered: bool = True) -> dict[str, Any] | None:
+    def set_flashcard_mastered(
+        self,
+        card_id: str,
+        mastered: bool = True,
+        srs: bool = False,
+        review_stage: int | None = None,
+        next_review_at: str | None = None,
+        today: dt.date | None = None,
+    ) -> dict[str, Any] | None:
+        cid = str(card_id or "").strip()
+        if not cid:
+            return None
+        srs_intervals = (1, 3, 7)
+        today_obj = today or dt.date.today()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
+            if row is None:
+                return None
+            if not mastered:
+                self._conn.execute(
+                    "UPDATE tips SET mastered = 0, mastered_at = '', review_stage = 0, next_review_at = '' WHERE id = ?",
+                    (cid,),
+                )
+            elif srs:
+                cur_stage = max(0, int(row["review_stage"] if "review_stage" in row.keys() and row["review_stage"] is not None else 0))
+                if review_stage is not None:
+                    new_stage = max(0, int(review_stage))
+                    nxt_date = str(next_review_at or "").strip()[:16]
+                elif cur_stage < len(srs_intervals):
+                    new_stage = cur_stage + 1
+                    nxt_date = (today_obj + dt.timedelta(days=srs_intervals[cur_stage])).isoformat()
+                else:
+                    new_stage = len(srs_intervals) + 1
+                    nxt_date = ""
+                graduated = 1 if (new_stage > len(srs_intervals) or not nxt_date) else 0
+                if graduated:
+                    nxt_date = ""
+                self._conn.execute(
+                    """
+                    UPDATE tips
+                    SET mastered = ?, mastered_at = ?, review_stage = ?, next_review_at = ?
+                    WHERE id = ?
+                    """,
+                    (graduated, _now_iso(), new_stage, nxt_date, cid),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE tips
+                    SET mastered = 1, mastered_at = ?, review_stage = ?, next_review_at = ''
+                    WHERE id = ?
+                    """,
+                    (_now_iso(), len(srs_intervals) + 1, cid),
+                )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
+            self.write_notebook_md()
+            return self._row_to_tip(updated, today=today_obj)
+
+    def set_flashcard_archived(self, card_id: str, archived: bool = True) -> dict[str, Any] | None:
         cid = str(card_id or "").strip()
         if not cid:
             return None
@@ -596,11 +798,11 @@ class MokuStore:
             row = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
             if row is None:
                 return None
-            mastered_int = 1 if mastered else 0
-            mastered_at = _now_iso() if mastered else ""
+            archived_int = 1 if archived else 0
+            archived_at = _now_iso() if archived else ""
             self._conn.execute(
-                "UPDATE tips SET mastered = ?, mastered_at = ? WHERE id = ?",
-                (mastered_int, mastered_at, cid),
+                "UPDATE tips SET archived = ?, archived_at = ? WHERE id = ?",
+                (archived_int, archived_at, cid),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
@@ -847,6 +1049,7 @@ class MokuStore:
         summary: str,
         mode: str = "audio",
         practice_date: str | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_summary = _clean_text(summary, max_len=280)
         if not clean_summary:
@@ -854,6 +1057,8 @@ class MokuStore:
         clean_mode = str(mode or "audio").strip().lower()
         if clean_mode not in ("audio", "omni"):
             clean_mode = "audio"
+        clean_metrics = self._sanitize_session_metrics(metrics)
+        metrics_json = json.dumps(clean_metrics, ensure_ascii=False) if clean_metrics else "{}"
 
         today_obj = _parse_date(practice_date) or dt.date.today()
         today_str = today_obj.isoformat()
@@ -873,10 +1078,10 @@ class MokuStore:
             self._set_meta_locked("last_practice_at", now)
             cur = self._conn.execute(
                 """
-                INSERT INTO sessions (mode, summary, review_md_path, llm_notes, streak_days, created_at)
-                VALUES (?, ?, '', '', ?, ?)
+                INSERT INTO sessions (mode, summary, review_md_path, llm_notes, streak_days, metrics_json, created_at)
+                VALUES (?, ?, '', '', ?, ?, ?)
                 """,
-                (clean_mode, clean_summary, streak, now),
+                (clean_mode, clean_summary, streak, metrics_json, now),
             )
             session_id = int(cur.lastrowid)
             self._conn.commit()
@@ -919,6 +1124,7 @@ class MokuStore:
                     """
                     SELECT * FROM tips
                     ORDER BY
+                        COALESCE(archived, 0) ASC,
                         mastered ASC,
                         (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC,
                         created_at DESC
@@ -926,7 +1132,9 @@ class MokuStore:
                 ).fetchall()
             ]
             vault_files = sorted(p.name for p in self.vault_dir.glob("*.md"))
-            mastered_count = sum(1 for t in tips if t["mastered"])
+            archived_count = sum(1 for t in tips if t.get("archived"))
+            active_tips = [t for t in tips if not t.get("archived")]
+            mastered_count = sum(1 for t in active_tips if t["mastered"])
             return {
                 "ok": True,
                 "streak_days": summary["streak_days"],
@@ -935,7 +1143,8 @@ class MokuStore:
                 "last_practice_at": summary["last_practice_at"],
                 "sessions_count": len(sessions),
                 "mastered_count": mastered_count,
-                "pending_count": len(tips) - mastered_count,
+                "pending_count": len(active_tips) - mastered_count,
+                "archived_count": archived_count,
                 "sessions": sessions,
                 "tips": tips,
                 "vault_files": vault_files,

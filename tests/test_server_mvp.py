@@ -419,6 +419,128 @@ class TestMokuServerMVP(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn("wind down", json.loads(nb_raw)["content"])
 
+    def test_session_metrics_persisted_and_rendered_in_debug_box(self) -> None:
+        sample_metrics = {
+            "duration_s": 192.4,
+            "turns_count": 8,
+            "interrupted_count": 2,
+            "cards_captured": 3,
+            "vision_calls": 3,
+            "vision_ok": 2,
+            "vision_cache_hits": 1,
+            "vision_avg_ms": 480,
+            "vision_models": {"MiniCPM-V-4.7-35B-A3B": 1, "MiniCPM-V-4.7-1B": 1},
+        }
+        code, fin = self._post(
+            "/api/sessions/finish",
+            {"summary": "Omni Show & Tell metrics check", "mode": "omni", "metrics": sample_metrics},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(fin["session"]["metrics"]["turns_count"], 8)
+        self.assertEqual(fin["session"]["metrics"]["vision_models"]["MiniCPM-V-4.7-35B-A3B"], 1)
+
+        code, rev_raw = self._get("/api/reviews")
+        self.assertEqual(code, 200)
+        rev = json.loads(rev_raw)
+        latest = rev["sessions"][0]
+        self.assertEqual(latest["metrics"]["interrupted_count"], 2)
+        self.assertEqual(latest["metrics"]["vision_avg_ms"], 480)
+        self.assertEqual(latest["metrics"]["cards_captured"], 3)
+
+        code, html = self._get("/")
+        self.assertEqual(code, 200)
+        self.assertIn("debug-box session-metrics", html)
+        self.assertIn("运行账本（轮次 / 打断 / 视觉模型）", html)
+
+    def test_flashcard_archive_unarchive_excludes_from_mission_and_splits_notebook(self) -> None:
+        code, added = self._post(
+            "/api/vocab_cards",
+            {"term": "on the same page", "meaning_zh": "达成共识", "context": "Let's get on the same page.", "kind": "vocab"},
+        )
+        self.assertEqual(code, 200)
+        cid = added["card"]["id"]
+
+        code, arch = self._post(f"/api/flashcards/{cid}/archive", {"archived": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(arch["flashcard"]["archived"])
+
+        # Archived card excluded from mission review_cards and pending_count
+        code, mraw = self._get("/api/mission")
+        self.assertEqual(code, 200)
+        mission = json.loads(mraw)
+        review_ids = [r["id"] for r in mission["review_cards"]]
+        self.assertNotIn(cid, review_ids)
+
+        code, rev_raw = self._get("/api/reviews")
+        self.assertEqual(code, 200)
+        rev = json.loads(rev_raw)
+        self.assertEqual(rev["archived_count"], 1)
+
+        # Obsidian notebook places archived card under ## 已归档
+        code, nb_raw = self._get("/api/vault/chinglish-notebook.md")
+        self.assertEqual(code, 200)
+        nb_content = json.loads(nb_raw)["content"]
+        self.assertIn("## 已归档", nb_content)
+        self.assertIn("on the same page", nb_content.split("## 已归档", 1)[1])
+
+        # Unarchive restores card to active pool
+        code, unarch = self._post(f"/api/flashcards/{cid}/archive", {"archived": False})
+        self.assertEqual(code, 200)
+        self.assertFalse(unarch["flashcard"]["archived"])
+        code, rev2_raw = self._get("/api/reviews")
+        self.assertEqual(json.loads(rev2_raw)["archived_count"], 0)
+
+    def test_srs_master_progression_resurface_and_notebook_status(self) -> None:
+        code, added = self._post(
+            "/api/vocab_cards",
+            {"term": "call it a day", "meaning_zh": "收工吧", "context": "Let's call it a day.", "kind": "vocab"},
+        )
+        self.assertEqual(code, 200)
+        cid = added["card"]["id"]
+
+        # Stage 1 via API with srs=True -> scheduled +1d, excluded from today's mission review_cards
+        code, m1 = self._post(f"/api/flashcards/{cid}/master", {"mastered": True, "srs": True})
+        self.assertEqual(code, 200)
+        fc1 = m1["flashcard"]
+        self.assertEqual(fc1["review_stage"], 1)
+        self.assertTrue(bool(fc1["next_review_at"]))
+        self.assertFalse(fc1["is_due"])
+        self.assertTrue(fc1["mastered"])
+
+        code, mraw = self._get("/api/mission")
+        self.assertEqual(code, 200)
+        review_ids = [r["id"] for r in json.loads(mraw)["review_cards"]]
+        self.assertNotIn(cid, review_ids)
+
+        # Obsidian notebook displays 巩固中(1/3 · YYYY-MM-DD)
+        code, nb_raw = self._get("/api/vault/chinglish-notebook.md")
+        self.assertEqual(code, 200)
+        nb_text = json.loads(nb_raw)["content"]
+        self.assertIn(f"巩固中(1/3 · {fc1['next_review_at']})", nb_text)
+
+        # Advance date to next_review_at in storage -> card resurfaces as due
+        due_day = dt.date.fromisoformat(fc1["next_review_at"])
+        mission_due = self.server.store.get_mission(today=due_day)
+        due_ids = [r["id"] for r in mission_due["review_cards"]]
+        self.assertIn(cid, due_ids)
+
+        # Stages 2 (+3d), 3 (+7d), 4 (graduated)
+        fc2 = self.server.store.set_flashcard_mastered(cid, True, srs=True, today=due_day)
+        self.assertEqual(fc2["review_stage"], 2)
+        d3 = dt.date.fromisoformat(fc2["next_review_at"])
+        self.assertEqual((d3 - due_day).days, 3)
+
+        fc3 = self.server.store.set_flashcard_mastered(cid, True, srs=True, today=d3)
+        self.assertEqual(fc3["review_stage"], 3)
+        d4 = dt.date.fromisoformat(fc3["next_review_at"])
+        self.assertEqual((d4 - d3).days, 7)
+
+        fc4 = self.server.store.set_flashcard_mastered(cid, True, srs=True, today=d4)
+        self.assertEqual(fc4["review_stage"], 4)
+        self.assertEqual(fc4["next_review_at"], "")
+        self.assertTrue(fc4["mastered"])
+        self.assertFalse(fc4["is_due"])
+
 
 if __name__ == "__main__":
     unittest.main()
