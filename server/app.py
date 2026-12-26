@@ -214,6 +214,15 @@ def _make_handler(
                 self._send_json(200, store.list_reviews())
                 return
 
+            if path.startswith("/api/vault/"):
+                fname = unquote(path[len("/api/vault/") :]).strip("/")
+                content = store.read_vault_file(fname)
+                if content is None:
+                    self._send_json(404, {"ok": False, "error": f"Vault file not found: {fname}"})
+                    return
+                self._send_json(200, {"ok": True, "filename": fname, "content": content})
+                return
+
             if path == "/api/chat_logs":
                 try:
                     days = int(qs.get("days", ["7"])[0])
@@ -283,6 +292,35 @@ def _make_handler(
                     self._send_json(404, {"ok": False, "error": f"Flashcard not found: {card_id}"})
                     return
                 self._send_json(200, {"ok": True, "flashcard": updated})
+                return
+
+            if path.startswith("/api/flashcards/") and path.endswith("/update"):
+                mid = path[len("/api/flashcards/") : -len("/update")]
+                card_id = unquote(mid).strip("/")
+                try:
+                    updated = store.update_flashcard(
+                        card_id,
+                        term=body.get("term") if "term" in body else body.get("native_way"),
+                        meaning_zh=body.get("meaning_zh") if "meaning_zh" in body else body.get("reason"),
+                        context=body.get("context") if "context" in body else body.get("user_said"),
+                        kind=body.get("kind"),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if updated is None:
+                    self._send_json(404, {"ok": False, "error": f"Flashcard not found: {card_id}"})
+                    return
+                self._send_json(200, {"ok": True, "flashcard": updated})
+                return
+
+            if path.startswith("/api/flashcards/") and path.endswith("/delete"):
+                mid = path[len("/api/flashcards/") : -len("/delete")]
+                card_id = unquote(mid).strip("/")
+                if not store.delete_flashcard(card_id):
+                    self._send_json(404, {"ok": False, "error": f"Flashcard not found: {card_id}"})
+                    return
+                self._send_json(200, {"ok": True, "deleted_id": card_id})
                 return
 
             if path == "/api/tips":
@@ -378,6 +416,9 @@ def _make_handler(
                         "ok": True,
                         "session": session,
                         "streak_days": session["streak_days"],
+                        "total_practice_days": session.get("total_practice_days", session["streak_days"]),
+                        "last_practice_date": session.get("last_practice_date", ""),
+                        "last_practice_at": session.get("last_practice_at", ""),
                         "missed_saved": len(missed_saved),
                     },
                 )

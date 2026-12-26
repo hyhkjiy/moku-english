@@ -278,6 +278,31 @@ class TestMoku3DEngine(unittest.TestCase):
         self.assertEqual(p_wrk.state, ST_WORKING)
         self.assertTrue(p_wrk.flags & FLAG_HOLD_TABLET)
 
+    def test_flame_decay_dim_melting_and_poke_wake(self) -> None:
+        self.assertLess(streak_flame_scale(0, "melting"), streak_flame_scale(0, "dim"))
+        self.assertLess(streak_flame_scale(0, "dim"), streak_flame_scale(0, "lit"))
+
+        ctrl = Moku3DController(300, 260, lib_path=self.lib_path)
+        t0 = 500.0
+        ctrl._last_render_at = t0
+        ctrl._last_interact_at = t0
+
+        dim_snap = {"mood": "happy", "mode": "desk", "mood_updated_at": 1.0, "streak_days": 2, "flame_status": "dim"}
+        p_dim = ctrl.build_params(dim_snap, now=t0 + 1.0)
+        self.assertEqual(p_dim.state, ST_SLEEPY)
+        self.assertAlmostEqual(p_dim.flame_scale, 0.72, places=2)
+
+        melt_snap = {"mood": "happy", "mode": "desk", "mood_updated_at": 1.0, "streak_days": 0, "flame_status": "melting"}
+        p_melt = ctrl.build_params(melt_snap, now=t0 + 2.0)
+        self.assertEqual(p_melt.state, ST_SLEEPING)
+        self.assertEqual(p_melt.mood_fx, FX_MELT)
+        self.assertAlmostEqual(p_melt.flame_scale, 0.55, places=2)
+
+        # Poking immediately wakes Moku out of melting
+        self.assertEqual(ctrl.on_poke(now=t0 + 2.5), "waking")
+        p_wake = ctrl.build_params(melt_snap, now=t0 + 2.6)
+        self.assertEqual(p_wake.state, ST_WAKING)
+
 
 if __name__ == "__main__":
     unittest.main()

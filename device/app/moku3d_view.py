@@ -137,8 +137,13 @@ IDLE_FIDGET_SEQ: tuple[tuple[int, int], ...] = (
 )
 
 
-def streak_flame_scale(streak_days: int) -> float:
-    """Map consecutive practice streak days to soul-flame height multiplier."""
+def streak_flame_scale(streak_days: int, flame_status: str = "lit") -> float:
+    """Map consecutive practice streak days and decay status to soul-flame height multiplier."""
+    status = str(flame_status or "").strip().lower()
+    if status == "melting":
+        return 0.55
+    if status == "dim":
+        return 0.72
     days = max(0, int(streak_days or 0))
     if days <= 0:
         return 0.85
@@ -522,8 +527,17 @@ class Moku3DController:
         if not is_one_shot and mood in ("melt", "sleepy", "working", "listening", "speaking"):
             return (st, fx, 0)
 
-        # Automatic organic sleep when left untouched on desk
+        # Desk mode: 24h dim (sleepy) / 48h melting (melt) soul-flame decay when idle
+        flame_status = str(snap.get("flame_status") or "").strip().lower()
         idle_s = max(0.0, now - self._last_interact_at)
+        if flame_status == "melting":
+            return (ST_SLEEPING, FX_MELT, 0)
+        if flame_status == "dim":
+            if idle_s >= IDLE_TO_SLEEPY_S + SLEEPY_TO_SLEEPING_S:
+                return (ST_SLEEPING, FX_NONE, 0)
+            return (ST_SLEEPY, FX_NONE, 0)
+
+        # Automatic organic sleep when left untouched on desk
         if idle_s >= IDLE_TO_SLEEPY_S + SLEEPY_TO_SLEEPING_S:
             return (ST_SLEEPING, FX_NONE, 0)
         if idle_s >= IDLE_TO_SLEEPY_S:
@@ -554,14 +568,15 @@ class Moku3DController:
 
         # Streak-based soul flame height multiplier (optional direct override via snap['flame_scale'])
         explicit_fs = snap.get("flame_scale")
+        flame_status = str(snap.get("flame_status") or "lit")
         if explicit_fs is not None:
             try:
                 fs = float(explicit_fs)
                 flame_scale = max(0.4, min(1.7, fs)) if fs > 0.05 else 1.0
             except (TypeError, ValueError):
-                flame_scale = streak_flame_scale(int(snap.get("streak_days") or 0))
+                flame_scale = streak_flame_scale(int(snap.get("streak_days") or 0), flame_status=flame_status)
         else:
-            flame_scale = streak_flame_scale(int(snap.get("streak_days") or 0))
+            flame_scale = streak_flame_scale(int(snap.get("streak_days") or 0), flame_status=flame_status)
         self._last_flame_scale = flame_scale
 
         # Smooth jelly shear spring-damper

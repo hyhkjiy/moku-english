@@ -2,6 +2,7 @@
 """Unit tests for Moku English M1 device assets, state, and local HTTP bridge."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sys
 import tempfile
@@ -102,15 +103,26 @@ class TestMokuState(unittest.TestCase):
         self.assertNotEqual(first["id"], nxt["id"])
         self.assertEqual(nxt["id"], peek_next["id"])
 
+        self.state.set_mode("flashcard")
         res = self.state.master_current_flashcard()
         self.assertTrue(res["ok"])
         self.assertEqual(res["mastered_id"], nxt["id"])
         self.assertEqual(res["mood"], "cheer")
+        # Still has unmastered cards -> stay in flashcard flow instead of kicking back to desk
+        self.assertFalse(res["all_mastered"])
+        self.assertEqual(res["mode"], "flashcard")
+
+        # Mastering every remaining card returns to desk with flame burst
+        burst_before = res["flame_burst_seq"]
+        while res["pending_count"] > 0:
+            res = self.state.master_current_flashcard()
+        self.assertTrue(res["all_mastered"])
         self.assertEqual(res["mode"], "desk")
+        self.assertEqual(res["flame_burst_seq"], burst_before + 1)
 
         reloaded = MokuState(data_dir=self.data_dir)
         snap = reloaded.snapshot()
-        self.assertEqual(snap["mastered_count"], 1)
+        self.assertEqual(snap["mastered_count"], total)
 
     def test_mission_tip_and_finish_session(self) -> None:
         mission = self.state.get_today_mission()
@@ -154,6 +166,77 @@ class TestMokuState(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.state.set_speed("turbo")
+
+    def test_true_streak_total_days_and_flame_decay(self) -> None:
+        tz = dt.timezone(dt.timedelta(hours=8))
+        # Brand new state: flame_status = new, streak = 0
+        s0 = self.state.snapshot(now_dt=dt.datetime(2026, 12, 20, 10, 0, tzinfo=tz))
+        self.assertEqual(s0["flame_status"], "new")
+        self.assertEqual(s0["streak_days"], 0)
+        self.assertEqual(s0["total_practice_days"], 0)
+
+        # Day 1 practice -> streak 1, total 1, lit
+        t1 = dt.datetime(2026, 12, 20, 20, 0, tzinfo=tz)
+        r1 = self.state.finish_session("Day 1", mode="audio", now_dt=t1)
+        self.assertEqual(r1["streak_days"], 1)
+        self.assertEqual(r1["total_practice_days"], 1)
+        self.assertEqual(self.state.snapshot(now_dt=t1 + dt.timedelta(hours=6))["flame_status"], "lit")
+
+        # Day 2 consecutive -> streak 2, total 2
+        t2 = dt.datetime(2026, 12, 21, 20, 0, tzinfo=tz)
+        r2 = self.state.finish_session("Day 2", mode="audio", now_dt=t2)
+        self.assertEqual(r2["streak_days"], 2)
+        self.assertEqual(r2["total_practice_days"], 2)
+
+        # 25h later -> dim (sleepy), still on day+1 so streak still active
+        s_dim = self.state.snapshot(now_dt=t2 + dt.timedelta(hours=25))
+        self.assertEqual(s_dim["flame_status"], "dim")
+        self.assertEqual(s_dim["streak_days"], 2)
+
+        # 50h later (day+2 gap) -> melting & effective streak drops to 0 while total_practice_days stays 2
+        t_gap = t2 + dt.timedelta(hours=50)
+        s_melt = self.state.snapshot(now_dt=t_gap)
+        self.assertEqual(s_melt["flame_status"], "melting")
+        self.assertEqual(s_melt["streak_days"], 0)
+        self.assertEqual(s_melt["total_practice_days"], 2)
+
+        # Practice after gap -> streak resets to 1, total_practice_days becomes 3, flame lit again
+        r3 = self.state.finish_session("Back after break", mode="audio", now_dt=t_gap)
+        self.assertEqual(r3["streak_days"], 1)
+        self.assertEqual(r3["total_practice_days"], 3)
+        self.assertEqual(self.state.snapshot(now_dt=t_gap + dt.timedelta(minutes=5))["flame_status"], "lit")
+
+    def test_user_quote_captured_into_session_chat_turns(self) -> None:
+        self.state.begin_session_log("audio")
+        self.state.record_chat_turn("moku", "What did you do this morning?", gap_s=1.2)
+        self.state.log_english_tip("I open the computer", "I turn on the computer", "电器开关用 turn on")
+        self.state.save_vocab_card("pick-me-up", "提神饮品", context="I need a pick-me-up today", kind="vocab")
+        res = self.state.query_recent_chat_logs(days=7, limit=10)
+        speakers = [e["speaker"] for e in res["entries"]]
+        self.assertIn("user_quote", speakers)
+        self.assertTrue(any("I open the computer" in e["text"] for e in res["entries"]))
+
+    def test_speed_revert_clears_dirty_and_pill_star(self) -> None:
+        import main as dev_main
+
+        self.state.set_speed("normal")
+        self.state.enter_session("audio")
+        self.assertFalse(self.state.snapshot()["speed_dirty_in_session"])
+        self.assertFalse(dev_main.MokuDeviceApp._pill_label(None, self.state.snapshot()).endswith("*"))
+
+        # Change normal -> slow marks dirty and adds '*' on pill
+        self.state.set_speed("slow", source="ui")
+        snap_dirty = self.state.snapshot()
+        self.assertTrue(snap_dirty["speed_dirty_in_session"])
+        self.assertTrue(snap_dirty["pending_speed_sync"])
+        self.assertTrue(dev_main.MokuDeviceApp._pill_label(None, snap_dirty).endswith("*"))
+
+        # Reverting slow -> normal before any tool call clears dirty and removes '*'
+        self.state.set_speed("normal", source="ui")
+        snap_clean = self.state.snapshot()
+        self.assertFalse(snap_clean["speed_dirty_in_session"])
+        self.assertFalse(snap_clean["pending_speed_sync"])
+        self.assertFalse(dev_main.MokuDeviceApp._pill_label(None, snap_clean).endswith("*"))
 
 
 class TestMokuBridgeServer(unittest.TestCase):
@@ -252,7 +335,8 @@ class TestMokuBridgeServer(unittest.TestCase):
 
         code, body, _ = self._post("/control", {"action": "master_card"})
         self.assertEqual(code, 200)
-        self.assertEqual(body["mode"], "desk")
+        self.assertEqual(body["mode"], "flashcard")
+        self.assertFalse(body["all_mastered"])
 
         code, body, _ = self._post("/control", {"action": "cycle_mood"})
         self.assertEqual(code, 200)

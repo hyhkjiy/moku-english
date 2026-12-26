@@ -141,6 +141,78 @@ class TestDeviceServerSync(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_outbox_dead_letter_401_auth_and_non_overwrite_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_data = root / "dev"
+            srv_data = root / "srv_data"
+            vault = root / "vault"
+
+            srv = MokuServer(host="127.0.0.1", port=0, data_dir=srv_data, vault_dir=vault, auth_token="secret-tok", quiet=True)
+            srv.start()
+            try:
+                url = f"http://{srv.address[0]}:{srv.address[1]}"
+
+                # 1) Wrong token -> 401 sets sync_status='auth_error' and preserves queued entry
+                bad_client = DeviceServerClient(data_dir=dev_data, server_url=url, auth_token="wrong-tok", timeout=1.0)
+                state = MokuState(data_dir=dev_data, server_client=bad_client)
+                state.log_english_tip("I very like tea", "I'm really into tea", "very 不修饰动词")
+                self.assertEqual(state.snapshot()["sync_status"], "auth_error")
+                self.assertEqual(state.snapshot()["outbox_pending"], 1)
+
+                # 2) Inject a corrupt line and a permanent 400 payload ahead of the valid queued item
+                existing_raw = (dev_data / "outbox.jsonl").read_text(encoding="utf-8").strip()
+                poison_lines = [
+                    "{not valid json",
+                    json.dumps({"path": "/api/tips", "payload": {"user_said": "", "native_way": ""}}),
+                    existing_raw,
+                ]
+                (dev_data / "outbox.jsonl").write_text("\n".join(poison_lines) + "\n", encoding="utf-8")
+
+                # Fix token -> corrupt & 400 move to outbox_dead.jsonl without blocking the valid 3rd item
+                bad_client.auth_token = "secret-tok"
+                ok = state.sync_from_server()
+                self.assertTrue(ok)
+                self.assertEqual(bad_client.outbox_count(), 0)
+                self.assertEqual(bad_client.dead_outbox_count(), 2)
+                self.assertEqual(state.snapshot()["sync_status"], "synced")
+                natives = [t["native_way"] for t in srv.store.list_reviews()["tips"]]
+                self.assertIn("I'm really into tea", natives)
+
+                # 3) Anti-overwrite merge when outbox still has pending items: local unsynced card must NOT be wiped
+                class _PartialOutboxClient(DeviceServerClient):
+                    def flush_outbox_detailed(self) -> dict:
+                        return {"flushed": 0, "remaining": 1, "dead": 0, "auth_error": False, "error": "temporary"}
+
+                    def outbox_count(self) -> int:
+                        return 1
+
+                p_client = _PartialOutboxClient(data_dir=dev_data, server_url=url, auth_token="secret-tok", timeout=1.0)
+                state2 = MokuState(data_dir=dev_data, server_client=p_client)
+                # Add a brand-new local card while server doesn't have it yet
+                state2._custom_cards.insert(
+                    0,
+                    {
+                        "id": "local_unsynced_1",
+                        "kind": "vocab",
+                        "chinglish": "unsynced context",
+                        "native": "unsynced idiom",
+                        "tip": "未同步词条",
+                    },
+                )
+                state2._mastered_ids.add("card_02")
+                # Sync pulls remote cards/mission, but because remaining_outbox=1 it must keep local card & mastered
+                synced = state2.sync_from_server()
+                self.assertFalse(synced)
+                snap2 = state2.snapshot()
+                self.assertEqual(snap2["sync_status"], "pending")
+                self.assertEqual(snap2["outbox_pending"], 1)
+                card_natives = [c["native"] for c in state2._custom_cards]
+                self.assertIn("unsynced idiom", card_natives)
+                self.assertIn("card_02", state2._mastered_ids)
+            finally:
+                srv.stop()
+
 
 class TestO5Runner(unittest.TestCase):
     def test_find_executable_fallback(self) -> None:

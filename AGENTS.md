@@ -1,6 +1,6 @@
 # AGENTS.md
 
-你在协助开发或部署 **Moku English**（松果 CAM / MaixCAM2 液态宠物全双工英语语伴）。开工前先读 [docs/MVP.md](docs/MVP.md)。
+你在协助开发或部署 **Moku English**（松果 CAM / MaixCAM2 液态宠物全双工英语语伴）。开工前先读 [docs/MVP.md](docs/MVP.md)；修改任何端侧或 Web UI 前先读 [DESIGN.md](DESIGN.md)（唯一设计事实源，不在本文件重复样式规则）。
 
 ## 已实测的松果 CAM 真机事实（1 GB 版，MaixPy 4.12.6，suite 1.1.12）
 

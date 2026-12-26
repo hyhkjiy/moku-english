@@ -60,6 +60,48 @@ def generate_review_notes(
         return None
 
 
+_TRIVIAL_VOCAB_TERMS = frozenset(
+    {
+        "mini",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "hi",
+        "hey",
+        "hello",
+        "bye",
+        "good",
+        "nice",
+        "great",
+        "cool",
+        "big",
+        "small",
+        "very",
+        "really",
+        "thanks",
+        "thank you",
+        "sorry",
+        "please",
+        "what",
+        "why",
+        "how",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "coffee",
+        "water",
+    }
+)
+
+
+def is_low_value_vocab_term(term: str) -> bool:
+    norm = " ".join(str(term or "").strip().lower().split())
+    if not norm or len(norm) <= 2:
+        return True
+    return norm in _TRIVIAL_VOCAB_TERMS
+
+
 def extract_vocab_cards_from_turns(
     turns: list[dict[str, Any]],
     base_url: str,
@@ -79,7 +121,8 @@ def extract_vocab_cards_from_turns(
         txt = str(t.get("text") or "").strip()
         if not txt:
             continue
-        spk = str(t.get("speaker") or "moku").strip()
+        raw_spk = str(t.get("speaker") or "moku").strip().lower()
+        spk = "User (captured quote)" if raw_spk == "user_quote" else ("User" if raw_spk == "user" else "Moku")
         gap = t.get("gap_s")
         meta = f" (pause {gap}s)" if isinstance(gap, (int, float)) and gap >= 6.0 else ""
         convo_lines.append(f"{spk}{meta}: {txt}")
@@ -87,11 +130,15 @@ def extract_vocab_cards_from_turns(
         return []
     convo_text = "\n".join(convo_lines)
     prompt = (
-        "Extract 1 to 3 English words or short phrases from this conversation that a Chinese learner "
-        "may find unfamiliar, idiomatic, or tricky to answer. Return ONLY a JSON array of objects with keys: "
+        "Note: This log mainly records Moku's spoken turns, pause lengths before turns, and any tool-captured user quotes "
+        "(there is NO full ASR transcript of the user). Do NOT invent unseen user sentences.\n"
+        "Extract 0 to 3 genuinely useful idiomatic phrases, phrasal verbs, collocations, or non-trivial words that a Chinese "
+        "intermediate English learner can review (prioritize expressions Moku used or questions right before long pauses >= 6s). "
+        "NEVER extract ultra-basic beginner words like 'mini', 'hello', 'good', 'nice', 'big', 'small', 'coffee'.\n"
+        "Return ONLY a JSON array of objects with keys: "
         '"term" (English word/phrase <= 40 chars), "meaning_zh" (concise Chinese meaning <= 30 chars), '
-        '"context" (exact short sentence from chat <= 120 chars), "kind" ("vocab" or "stuck").\n\n'
-        f"Conversation:\n{convo_text}"
+        '"context" (exact short sentence from the log <= 120 chars), "kind" ("vocab" or "stuck").\n\n'
+        f"Log:\n{convo_text}"
     )
     payload = {
         "model": model or "MiniCPM5-15B-A2.5B",
@@ -128,12 +175,12 @@ def extract_vocab_cards_from_turns(
         if not isinstance(items, list):
             return []
         out: list[dict[str, str]] = []
-        for item in items[:3]:
+        for item in items[:5]:
             if not isinstance(item, dict):
                 continue
             term = str(item.get("term") or "").strip()
             meaning_zh = str(item.get("meaning_zh") or "").strip()
-            if not term or not meaning_zh:
+            if not term or not meaning_zh or is_low_value_vocab_term(term):
                 continue
             kind = str(item.get("kind") or "vocab").strip().lower()
             if kind not in ("vocab", "stuck"):
@@ -146,6 +193,8 @@ def extract_vocab_cards_from_turns(
                     "kind": kind,
                 }
             )
+            if len(out) >= 3:
+                break
         return out
     except Exception:
         return []

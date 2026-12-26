@@ -170,6 +170,95 @@ def normalize_mood(mood: str) -> str:
     return key
 
 
+def _parse_date(date_str: str | None) -> dt.date | None:
+    raw = str(date_str or "").strip()[:10]
+    if len(raw) != 10:
+        return None
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _parse_iso_dt(ts: str | None) -> dt.datetime | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        return parsed
+    except ValueError:
+        return None
+
+
+def compute_streak_on_practice(
+    last_date_str: str,
+    prev_streak: int,
+    today: dt.date | None = None,
+) -> tuple[int, bool]:
+    """Return (new_streak_days, is_new_practice_day) using true consecutive calendar days."""
+    ref = today or dt.date.today()
+    prev = max(0, int(prev_streak or 0))
+    last = _parse_date(last_date_str)
+    if last == ref:
+        return (max(1, prev), False)
+    if last is not None and (ref - last).days == 1:
+        return (prev + 1, True)
+    return (1, True)
+
+
+def effective_streak_days(
+    last_date_str: str,
+    stored_streak: int,
+    today: dt.date | None = None,
+) -> int:
+    """Return active consecutive streak, resetting to 0 once >= 2 calendar days pass."""
+    streak = max(0, int(stored_streak or 0))
+    if streak <= 0:
+        return 0
+    last = _parse_date(last_date_str)
+    if last is None:
+        return 0
+    ref = today or dt.date.today()
+    if (ref - last).days > 1:
+        return 0
+    return streak
+
+
+def compute_flame_status(
+    last_practice_date: str,
+    last_practice_at: str = "",
+    now_dt: dt.datetime | None = None,
+) -> tuple[str, float | None]:
+    """Compute (flame_status, hours_since_practice): 'new' | 'lit' | 'dim' (24h+) | 'melting' (48h+)."""
+    now = now_dt or dt.datetime.now().astimezone()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+    parsed_at = _parse_iso_dt(last_practice_at)
+    if parsed_at is not None:
+        hours = max(0.0, (now - parsed_at).total_seconds() / 3600.0)
+        if hours >= 48.0:
+            return ("melting", round(hours, 1))
+        if hours >= 24.0:
+            return ("dim", round(hours, 1))
+        return ("lit", round(hours, 1))
+    last_date = _parse_date(last_practice_date)
+    if last_date is None:
+        return ("new", None)
+    days_gap = max(0, (now.date() - last_date).days)
+    if days_gap >= 3:
+        return ("melting", float(days_gap * 24))
+    if days_gap == 2:
+        return ("dim", 36.0)
+    if days_gap == 1:
+        return ("lit", 12.0)
+    return ("lit", 0.0)
+
+
 class MokuState:
     """Shared state accessed concurrently by the MaixPy render loop and HTTP bridge."""
 
@@ -208,7 +297,9 @@ class MokuState:
         self._mood_updated_at = time.time()
 
         self._streak_days = 0
+        self._total_practice_days = 0
         self._last_practice_date = ""
+        self._last_practice_at = ""
         self._custom_cards: list[dict[str, Any]] = []
         self._mastered_ids: set[str] = set()
         self._card_index = 0
@@ -220,6 +311,7 @@ class MokuState:
         self._volume = 76
         self._last_nonzero_volume = 76
         self._speed = "normal"
+        self._session_applied_speed = ""
         self._controls_open = False
         self._speed_dirty_in_session = False
         self._pending_speed_sync: str | None = None
@@ -300,7 +392,9 @@ class MokuState:
         if not isinstance(raw, dict):
             return
         self._streak_days = max(0, int(raw.get("streak_days") or 0))
+        self._total_practice_days = max(self._streak_days, int(raw.get("total_practice_days") or self._streak_days))
         self._last_practice_date = str(raw.get("last_practice_date") or "")
+        self._last_practice_at = str(raw.get("last_practice_at") or "")
         mastered = raw.get("mastered_ids")
         if isinstance(mastered, list):
             self._mastered_ids = {str(x) for x in mastered if x}
@@ -330,9 +424,11 @@ class MokuState:
     def _save_persisted_locked(self) -> None:
         payload = {
             "streak_days": self._streak_days,
+            "total_practice_days": self._total_practice_days,
             "last_practice_date": self._last_practice_date,
+            "last_practice_at": self._last_practice_at,
             "mastered_ids": sorted(self._mastered_ids),
-            "custom_cards": self._custom_cards[:50],
+            "custom_cards": self._custom_cards[:60],
             "tips_count": self._tips_count,
             "sessions_count": self._sessions_count,
             "topic": self._topic,
@@ -602,14 +698,63 @@ class MokuState:
             self._practice_card = enriched
             return dict(enriched)
 
+    def _merge_remote_streak_locked(self, remote: dict[str, Any]) -> None:
+        if not isinstance(remote, dict):
+            return
+        if "total_practice_days" in remote:
+            self._total_practice_days = max(self._total_practice_days, int(remote.get("total_practice_days") or 0))
+        remote_date = str(remote.get("last_practice_date") or "").strip()
+        remote_at = str(remote.get("last_practice_at") or "").strip()
+        remote_streak = max(0, int(remote.get("streak_days") or 0)) if "streak_days" in remote else None
+        if remote_streak is None:
+            return
+        local_date = self._last_practice_date.strip()
+        if remote_date and (not local_date or remote_date > local_date):
+            self._last_practice_date = remote_date
+            self._streak_days = remote_streak
+            if remote_at:
+                self._last_practice_at = remote_at
+        elif remote_date and remote_date == local_date:
+            self._streak_days = max(self._streak_days, remote_streak)
+            if remote_at and (not self._last_practice_at or remote_at > self._last_practice_at):
+                self._last_practice_at = remote_at
+        elif not remote_date and not local_date:
+            self._streak_days = max(self._streak_days, remote_streak)
+        self._total_practice_days = max(self._total_practice_days, self._streak_days)
+
+    def _sync_status_locked(self) -> tuple[str, int]:
+        client = self.server_client
+        if client is None or not getattr(client, "configured", False):
+            return ("local_only", 0)
+        pending = int(client.outbox_count()) if hasattr(client, "outbox_count") else 0
+        auth_err = bool(getattr(client, "auth_error", False))
+        if auth_err:
+            return ("auth_error", pending)
+        if pending > 0:
+            return ("pending", pending)
+        if self._server_synced:
+            return ("synced", 0)
+        return ("offline", 0)
+
     def sync_from_server(self) -> bool:
         """Pull mission & flashcards from Moku Server and flush any queued offline writes."""
         client = self.server_client
         if client is None or not getattr(client, "configured", False):
             return False
-        client.flush_outbox()
+        if hasattr(client, "flush_outbox_detailed"):
+            flush_info = client.flush_outbox_detailed()
+            remaining_outbox = int(flush_info.get("remaining") or 0)
+            auth_err = bool(flush_info.get("auth_error", False))
+        else:
+            client.flush_outbox()
+            remaining_outbox = int(client.outbox_count()) if hasattr(client, "outbox_count") else 0
+            auth_err = bool(getattr(client, "auth_error", False))
+
         mission = client.fetch_mission()
         cards = client.fetch_flashcards()
+        auth_err = auth_err or bool(getattr(client, "auth_error", False))
+        if hasattr(client, "outbox_count"):
+            remaining_outbox = int(client.outbox_count())
         if mission is None and cards is None:
             with self._lock:
                 self._server_synced = False
@@ -619,8 +764,7 @@ class MokuState:
                 topic = mission.get("topic")
                 if isinstance(topic, str) and topic.strip():
                     self._topic = normalize_phrase(topic, max_len=120)
-                if "streak_days" in mission:
-                    self._streak_days = max(self._streak_days, int(mission.get("streak_days") or 0))
+                self._merge_remote_streak_locked(mission)
             if isinstance(cards, list) and cards:
                 custom: list[dict[str, Any]] = []
                 mastered: set[str] = set()
@@ -646,11 +790,28 @@ class MokuState:
                                 "created_at": str(item.get("created_at") or ""),
                             }
                         )
-                self._custom_cards = custom[:60]
-                self._mastered_ids = mastered
-            self._server_synced = True
+                if remaining_outbox == 0:
+                    self._custom_cards = custom[:60]
+                    self._mastered_ids = mastered
+                else:
+                    # Keep unsynced local cards & mastered marks; append remote items not yet present locally
+                    local_ids = {str(c.get("id") or "") for c in self._custom_cards}
+                    local_keys = {
+                        (str(c.get("kind") or "chinglish"), str(c.get("native") or c.get("term") or "").strip().lower())
+                        for c in self._custom_cards
+                    }
+                    merged = list(self._custom_cards)
+                    for item in custom:
+                        key = (item["kind"], item["native"].strip().lower())
+                        if item["id"] not in local_ids and key not in local_keys:
+                            merged.append(item)
+                            local_ids.add(item["id"])
+                            local_keys.add(key)
+                    self._custom_cards = merged[:60]
+                    self._mastered_ids |= mastered
+            self._server_synced = (remaining_outbox == 0) and (not auth_err)
             self._save_persisted_locked()
-        return True
+        return self._server_synced
 
     def enter_session(self, session_mode: str = "audio") -> dict[str, Any]:
         sm = str(session_mode or "audio").strip().lower()
@@ -662,6 +823,7 @@ class MokuState:
             self._session_mode = sm
             self._session_phase = "connecting"
             self._session_started_at = time.monotonic()
+            self._session_applied_speed = self._speed
             self._speed_dirty_in_session = False
             self._pending_speed_sync = None
             self._spoken_text = ""
@@ -697,6 +859,7 @@ class MokuState:
             self._session_mode = ""
             self._session_phase = ""
             self._session_started_at = 0.0
+            self._session_applied_speed = ""
             self._speed_dirty_in_session = False
             self._pending_speed_sync = None
             self._spoken_text = ""
@@ -865,14 +1028,20 @@ class MokuState:
             raise ValueError(f"Unsupported speed: {speed!r}")
         src = str(source or "ui").strip().lower()
         with self._lock:
-            changed = key != self._speed
             self._speed = key
             if src == "voice":
+                if self._mode == "session":
+                    self._session_applied_speed = self._speed
                 self._speed_dirty_in_session = False
                 self._pending_speed_sync = None
-            elif changed and self._mode == "session":
-                self._speed_dirty_in_session = True
-                self._pending_speed_sync = self._speed
+            elif self._mode == "session":
+                applied = self._session_applied_speed or self._speed
+                dirty = self._speed != applied
+                self._speed_dirty_in_session = dirty
+                self._pending_speed_sync = self._speed if dirty else None
+            else:
+                self._speed_dirty_in_session = False
+                self._pending_speed_sync = None
             self._save_persisted_locked()
             return {
                 "ok": True,
@@ -880,6 +1049,7 @@ class MokuState:
                 "speed_label": SPEED_LABELS[self._speed],
                 "speed_dirty_in_session": self._speed_dirty_in_session,
                 "pending_speed_sync": bool(self._pending_speed_sync),
+                "session_applied_speed": self._session_applied_speed,
             }
 
     def consume_pending_speed_sync(self) -> str | None:
@@ -887,6 +1057,7 @@ class MokuState:
             if not self._pending_speed_sync or self._mode != "session":
                 return None
             speed = self._pending_speed_sync
+            self._session_applied_speed = speed
             self._pending_speed_sync = None
             self._speed_dirty_in_session = False
             return SPEED_LIVE_INSTRUCTIONS.get(speed)
@@ -955,22 +1126,36 @@ class MokuState:
                 idx = self._card_index % len(cards)
                 mastered_id = cards[idx]["id"]
                 self._mastered_ids.add(mastered_id)
-                self._card_index = (idx + 1) % len(cards)
-            self._mode = "desk"
-            self._save_persisted_locked()
-            pending_after = sum(1 for c in self._build_cards_locked() if not c["mastered"])
-            if pending_after == 0 and cards:
+            cards_after = self._build_cards_locked()
+            pending_after = sum(1 for c in cards_after if not c["mastered"])
+            all_mastered = bool(cards_after and pending_after == 0)
+            if cards_after:
+                # Keep unmastered cards at the front; move cleanly to the next card in deck
+                self._card_index = 0 if pending_after > 0 else ((self._card_index + 1) % len(cards_after))
+            if all_mastered:
+                self._mode = "desk"
                 self._flame_burst_seq += 1
-            self._mood = "cheer"
-            self._phrase = "Nailed it! +1"
-            self._mood_updated_at = time.time()
-            self._mood_revert_at = time.monotonic() + 2.5
-            self._revert_mood = "happy"
-            self._revert_phrase = "Tap for a quick flashcard"
+                self._mood = "cheer"
+                self._phrase = "All cards nailed! +1"
+                self._mood_updated_at = time.time()
+                self._mood_revert_at = time.monotonic() + 2.8
+                self._revert_mood = "happy"
+                self._revert_phrase = "Tap for a quick flashcard"
+            else:
+                # Stay in flashcard flow so continuous review isn't interrupted
+                self._mood = "cheer"
+                self._phrase = "Nailed it! +1"
+                self._mood_updated_at = time.time()
+                self._mood_revert_at = time.monotonic() + 2.0
+                self._revert_mood = "happy"
+                self._revert_phrase = "Tap for a quick flashcard"
+            self._save_persisted_locked()
             result = {
                 "ok": True,
                 "mastered_id": mastered_id,
-                "mastered_count": sum(1 for c in self._build_cards_locked() if c["mastered"]),
+                "mastered_count": sum(1 for c in cards_after if c["mastered"]),
+                "pending_count": pending_after,
+                "all_mastered": all_mastered,
                 "flame_burst_seq": self._flame_burst_seq,
                 "mood": self._mood,
                 "phrase": self._phrase,
@@ -986,13 +1171,14 @@ class MokuState:
     def get_today_mission(self) -> dict[str, Any]:
         with self._lock:
             practice = dict(self._practice_card) if self._practice_card is not None else None
+            eff_streak = effective_streak_days(self._last_practice_date, self._streak_days)
         if practice is not None:
             return {
                 "ok": True,
                 "topic": normalize_phrase(f"Revisit '{practice['term']}' from our last chat", max_len=140),
                 "opener_vibe": "warm_callback",
                 "alt_topics": [],
-                "streak_days": self._streak_days,
+                "streak_days": eff_streak,
                 "pending_cards": sum(1 for c in self._build_cards_locked() if not c["mastered"]),
                 "speaking_speed": self._speed,
                 "review_cards": [],
@@ -1010,15 +1196,16 @@ class MokuState:
                 with self._lock:
                     if remote.get("topic"):
                         self._topic = normalize_phrase(remote["topic"], max_len=120)
-                    if "streak_days" in remote:
-                        self._streak_days = max(self._streak_days, int(remote.get("streak_days") or 0))
-                    self._server_synced = True
+                    self._merge_remote_streak_locked(remote)
+                    pending_outbox = int(self.server_client.outbox_count()) if hasattr(self.server_client, "outbox_count") else 0
+                    self._server_synced = (pending_outbox == 0) and (not bool(getattr(self.server_client, "auth_error", False)))
+                    eff_streak = effective_streak_days(self._last_practice_date, self._streak_days)
                 return {
                     "ok": True,
                     "topic": normalize_phrase(remote.get("topic") or self._topic, max_len=140),
                     "opener_vibe": str(remote.get("opener_vibe") or OPENER_VIBES[0]),
                     "alt_topics": [normalize_phrase(t, max_len=90) for t in list(remote.get("alt_topics") or [])[:2]],
-                    "streak_days": int(remote.get("streak_days") or self._streak_days),
+                    "streak_days": eff_streak,
                     "pending_cards": int(remote.get("pending_cards") or 0),
                     "speaking_speed": self._speed,
                     "review_cards": list(remote.get("review_cards") or [])[:2],
@@ -1041,12 +1228,13 @@ class MokuState:
                 }
                 for c in unmastered[:2]
             ]
+            eff_streak = effective_streak_days(self._last_practice_date, self._streak_days)
             return {
                 "ok": True,
                 "topic": topic,
                 "opener_vibe": vibe,
                 "alt_topics": [normalize_phrase(t, max_len=90) for t in alts],
-                "streak_days": self._streak_days,
+                "streak_days": eff_streak,
                 "pending_cards": len(unmastered),
                 "speaking_speed": self._speed,
                 "review_cards": review,
@@ -1140,6 +1328,20 @@ class MokuState:
                     "ts": now_iso,
                 },
             )
+            if sess_key and clean_ctx and clean_ctx != "来自最近对话":
+                last_moku = self._active_session_turns[-1]["text"] if self._active_session_turns else ""
+                if clean_ctx.strip().lower() != str(last_moku).strip().lower():
+                    quote_text = f"{clean_ctx} ({clean_term}: {clean_meaning})"
+                    quote_turn = {
+                        "ts": now_iso,
+                        "speaker": "user_quote",
+                        "text": normalize_phrase(quote_text, max_len=240),
+                        "gap_s": 0.0,
+                        "interrupted": False,
+                    }
+                    self._active_session_turns.append(quote_turn)
+                    if len(self._active_session_turns) > 200:
+                        self._active_session_turns = self._active_session_turns[-200:]
             self._save_persisted_locked()
 
         synced = False
@@ -1207,6 +1409,26 @@ class MokuState:
                     "ts": now_iso,
                 },
             )
+            if sess_key:
+                quote_turn = {
+                    "ts": now_iso,
+                    "speaker": "user_quote",
+                    "text": normalize_phrase(f"{said} -> {native}", max_len=240),
+                    "gap_s": 0.0,
+                    "interrupted": False,
+                }
+                self._active_session_turns.append(quote_turn)
+                if len(self._active_session_turns) > 200:
+                    self._active_session_turns = self._active_session_turns[-200:]
+                self._append_chat_log_file_locked(
+                    self._active_session_date or dt.date.today().isoformat(),
+                    {
+                        "type": "turn",
+                        "session_key": sess_key,
+                        "topic": self._topic,
+                        **quote_turn,
+                    },
+                )
             self._save_persisted_locked()
             short_native = native if len(native) <= 24 else native[:21].rstrip() + "..."
             bubble = normalize_phrase(f'Try: "{short_native}"', max_len=64)
@@ -1239,6 +1461,7 @@ class MokuState:
         summary: str,
         mode: str = "audio",
         missed_cards: list[dict[str, Any]] | None = None,
+        now_dt: dt.datetime | None = None,
     ) -> dict[str, Any]:
         clean_summary = normalize_phrase(summary, max_len=160)
         if not clean_summary:
@@ -1274,20 +1497,32 @@ class MokuState:
                 except ValueError:
                     continue
 
-        today_str = dt.date.today().isoformat()
-        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        ref_dt = now_dt or dt.datetime.now().astimezone()
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        today_obj = ref_dt.date()
+        today_str = today_obj.isoformat()
+        now_iso = ref_dt.isoformat(timespec="seconds")
         with self._lock:
             sess_key = self._active_session_key
-            if self._last_practice_date != today_str:
-                self._streak_days += 1
+            new_streak, is_new_day = compute_streak_on_practice(
+                self._last_practice_date,
+                self._streak_days,
+                today=today_obj,
+            )
+            if is_new_day:
+                self._streak_days = new_streak
+                self._total_practice_days += 1
                 self._last_practice_date = today_str
                 self._flame_burst_seq += 1
+            self._last_practice_at = now_iso
             self._sessions_count += 1
             entry = {
                 "session_no": self._sessions_count,
                 "mode": clean_mode,
                 "summary": clean_summary,
                 "streak_days": self._streak_days,
+                "total_practice_days": self._total_practice_days,
                 "missed_saved": len(saved_missed),
                 "ts": now_iso,
             }
@@ -1300,6 +1535,7 @@ class MokuState:
             self._revert_phrase = None
             self._mood_updated_at = time.time()
             streak_days = self._streak_days
+            total_days = self._total_practice_days
             sessions_count = self._sessions_count
 
         synced = False
@@ -1311,16 +1547,19 @@ class MokuState:
                 session_key=sess_key,
             )
             synced = bool(resp and resp.get("ok"))
-            if synced and "streak_days" in resp:
+            if synced:
                 with self._lock:
-                    self._streak_days = max(self._streak_days, int(resp["streak_days"] or 0))
-                    streak_days = self._streak_days
-                    self._server_synced = True
+                    self._merge_remote_streak_locked(resp)
+                    streak_days = effective_streak_days(self._last_practice_date, self._streak_days, today=today_obj)
+                    total_days = self._total_practice_days
+                    pending_outbox = int(self.server_client.outbox_count()) if hasattr(self.server_client, "outbox_count") else 0
+                    self._server_synced = (pending_outbox == 0) and (not bool(getattr(self.server_client, "auth_error", False)))
                     self._save_persisted_locked()
 
         return {
             "ok": True,
             "streak_days": streak_days,
+            "total_practice_days": total_days,
             "sessions_count": sessions_count,
             "mode": clean_mode,
             "missed_saved": len(saved_missed),
@@ -1398,7 +1637,7 @@ class MokuState:
             self._spoken_updated_at = time.time()
             self._phrase = self._spoken_text
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, now_dt: dt.datetime | None = None) -> dict[str, Any]:
         with self._lock:
             cards = self._build_cards_locked()
             idx = self._card_index % len(cards) if cards else 0
@@ -1407,6 +1646,14 @@ class MokuState:
             pending_count = len(cards) - mastered_count
             elapsed = round(max(0.0, time.monotonic() - self._session_started_at), 1) if self._session_started_at else 0.0
             srv_url = getattr(self.server_client, "server_url", "") if self.server_client is not None else ""
+            ref_dt = now_dt or dt.datetime.now().astimezone()
+            eff_streak = effective_streak_days(self._last_practice_date, self._streak_days, today=ref_dt.date())
+            flame_status, hours_since = compute_flame_status(
+                self._last_practice_date,
+                self._last_practice_at,
+                now_dt=ref_dt,
+            )
+            sync_status, outbox_pending = self._sync_status_locked()
             return {
                 "ok": True,
                 "mood": self._mood,
@@ -1418,8 +1665,12 @@ class MokuState:
                 "mood_updated_at": round(self._mood_updated_at, 3),
                 "fps": self._fps,
                 "uptime_s": round(time.monotonic() - self.started_at, 1),
-                "streak_days": self._streak_days,
+                "streak_days": eff_streak,
+                "total_practice_days": self._total_practice_days,
                 "last_practice_date": self._last_practice_date,
+                "last_practice_at": self._last_practice_at,
+                "flame_status": flame_status,
+                "hours_since_practice": hours_since,
                 "tips_count": self._tips_count,
                 "sessions_count": self._sessions_count,
                 "card_index": idx + 1 if cards else 0,
@@ -1428,11 +1679,14 @@ class MokuState:
                 "pending_count": pending_count,
                 "current_card": current,
                 "topic": self._topic,
-                "server_synced": self._server_synced,
+                "server_synced": sync_status == "synced",
+                "sync_status": sync_status,
+                "outbox_pending": outbox_pending,
                 "server_url": srv_url,
                 "volume": self._volume,
                 "speed": self._speed,
                 "speed_label": SPEED_LABELS.get(self._speed, "正常"),
+                "session_applied_speed": self._session_applied_speed,
                 "controls_open": self._controls_open,
                 "speed_dirty_in_session": self._speed_dirty_in_session,
                 "pending_speed_sync": bool(self._pending_speed_sync),

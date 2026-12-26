@@ -82,6 +82,50 @@ def _now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _parse_date(date_str: str | None) -> dt.date | None:
+    raw = str(date_str or "").strip()[:10]
+    if len(raw) != 10:
+        return None
+    try:
+        return dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def compute_streak_on_practice(
+    last_date_str: str,
+    prev_streak: int,
+    today: dt.date | None = None,
+) -> tuple[int, bool]:
+    """Return (new_streak_days, is_new_practice_day) using true consecutive calendar days."""
+    ref = today or dt.date.today()
+    prev = max(0, int(prev_streak or 0))
+    last = _parse_date(last_date_str)
+    if last == ref:
+        return (max(1, prev), False)
+    if last is not None and (ref - last).days == 1:
+        return (prev + 1, True)
+    return (1, True)
+
+
+def effective_streak_days(
+    last_date_str: str,
+    stored_streak: int,
+    today: dt.date | None = None,
+) -> int:
+    """Return active consecutive streak, resetting to 0 when >= 2 calendar days elapsed."""
+    streak = max(0, int(stored_streak or 0))
+    if streak <= 0:
+        return 0
+    last = _parse_date(last_date_str)
+    if last is None:
+        return 0
+    ref = today or dt.date.today()
+    if (ref - last).days > 1:
+        return 0
+    return streak
+
+
 class MokuStore:
     """Thread-safe SQLite storage with automatic Obsidian Markdown vault export."""
 
@@ -181,6 +225,11 @@ class MokuStore:
                 self._set_meta_locked("streak_days", "0")
             if self._get_meta_locked("last_practice_date") is None:
                 self._set_meta_locked("last_practice_date", "")
+            if self._get_meta_locked("last_practice_at") is None:
+                self._set_meta_locked("last_practice_at", "")
+            if self._get_meta_locked("total_practice_days") is None:
+                migrated_total = max(0, int(self._get_meta_locked("streak_days") or 0))
+                self._set_meta_locked("total_practice_days", str(migrated_total))
             self._conn.commit()
             self.write_notebook_md()
 
@@ -205,6 +254,21 @@ class MokuStore:
             "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+    def _streak_summary_locked(self, today: dt.date | None = None) -> dict[str, Any]:
+        stored_streak = max(0, int(self._get_meta_locked("streak_days") or 0))
+        last_date = self._get_meta_locked("last_practice_date") or ""
+        last_at = self._get_meta_locked("last_practice_at") or ""
+        total_raw = self._get_meta_locked("total_practice_days")
+        total_days = max(stored_streak, int(total_raw or 0)) if total_raw is not None else stored_streak
+        eff_streak = effective_streak_days(last_date, stored_streak, today=today)
+        return {
+            "streak_days": eff_streak,
+            "stored_streak_days": stored_streak,
+            "total_practice_days": total_days,
+            "last_practice_date": last_date,
+            "last_practice_at": last_at,
+        }
 
     def _row_to_tip(self, row: sqlite3.Row) -> dict[str, Any]:
         keys = row.keys()
@@ -299,12 +363,15 @@ class MokuStore:
             rows = self._conn.execute(
                 "SELECT * FROM tips ORDER BY mastered ASC, (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC, created_at DESC"
             ).fetchall()
-            streak = int(self._get_meta_locked("streak_days") or 0)
+            summary = self._streak_summary_locked()
+            streak = summary["streak_days"]
+            total_days = summary["total_practice_days"]
             lines = [
                 "---",
                 "tags: [moku-english, chinglish-notebook]",
                 f"updated_at: {_now_iso()}",
                 f"streak_days: {streak}",
+                f"total_practice_days: {total_days}",
                 f"total_tips: {len(rows)}",
                 "---",
                 "",
@@ -335,13 +402,19 @@ class MokuStore:
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         path = self.vault_dir / f"{day}-moku-english.md"
         with self._lock:
-            streak = int(self._get_meta_locked("streak_days") or 0)
+            streak = self._streak_summary_locked()["streak_days"]
             sessions = self._conn.execute(
                 "SELECT * FROM sessions WHERE created_at LIKE ? ORDER BY id ASC",
                 (f"{day}%",),
             ).fetchall()
-            recent_tips = self._conn.execute(
-                "SELECT * FROM tips ORDER BY (CASE WHEN id LIKE 'card_%' THEN 1 ELSE 0 END) ASC, created_at DESC LIMIT 12"
+            day_tips = self._conn.execute(
+                """
+                SELECT * FROM tips
+                WHERE (created_at LIKE ? AND id NOT LIKE 'card_%')
+                   OR mastered_at LIKE ?
+                ORDER BY created_at DESC LIMIT 24
+                """,
+                (f"{day}%", f"{day}%"),
             ).fetchall()
             topic = self._active_topic_locked()
             lines = [
@@ -376,21 +449,23 @@ class MokuStore:
                 lines.append("_暂无今日会话记录_")
                 lines.append("")
 
-            lines.extend(
-                [
-                    "## 最近生词与纠错",
-                    "",
-                    "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
-                    "|---|---|---|---|---|",
-                ]
-            )
-            for r in recent_tips:
-                keys = r.keys()
-                kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
-                status = "已掌握" if r["mastered"] else "待复习"
-                lines.append(
-                    f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
+            lines.extend(["## 今日新增与复习词卡", ""])
+            if day_tips:
+                lines.extend(
+                    [
+                        "| 类型 | 聊天情境 / 原话 | 单词 / 地道表达 | 中文解释 | 状态 |",
+                        "|---|---|---|---|---|",
+                    ]
                 )
+                for r in day_tips:
+                    keys = r.keys()
+                    kind = str(r["kind"] if "kind" in keys and r["kind"] else "chinglish")
+                    status = "已掌握" if r["mastered"] else "待复习"
+                    lines.append(
+                        f"| {self._kind_label(kind)} | {_md_cell(r['user_said'])} | **{_md_cell(r['native_way'])}** | {_md_cell(r['reason'])} | {status} |"
+                    )
+            else:
+                lines.append("_今日暂无新增或复习词卡_")
             lines.append("")
             tmp = path.with_suffix(".tmp")
             tmp.write_text("\n".join(lines), encoding="utf-8")
@@ -399,13 +474,16 @@ class MokuStore:
 
     def health(self) -> dict[str, Any]:
         with self._lock:
-            streak = int(self._get_meta_locked("streak_days") or 0)
+            summary = self._streak_summary_locked()
             total_tips = self._conn.execute("SELECT COUNT(*) FROM tips").fetchone()[0]
             pending_tips = self._conn.execute("SELECT COUNT(*) FROM tips WHERE mastered = 0").fetchone()[0]
             sessions_count = self._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             return {
                 "ok": True,
-                "streak_days": streak,
+                "streak_days": summary["streak_days"],
+                "total_practice_days": summary["total_practice_days"],
+                "last_practice_date": summary["last_practice_date"],
+                "last_practice_at": summary["last_practice_at"],
                 "total_tips": total_tips,
                 "pending_cards": pending_tips,
                 "sessions_count": sessions_count,
@@ -471,7 +549,7 @@ class MokuStore:
     def get_mission(self) -> dict[str, Any]:
         with self._lock:
             topic, alt_topics, opener_vibe = self._rotate_topic_locked()
-            streak = int(self._get_meta_locked("streak_days") or 0)
+            summary = self._streak_summary_locked()
             pending_rows = self._conn.execute(
                 "SELECT * FROM tips WHERE mastered = 0 ORDER BY created_at DESC"
             ).fetchall()
@@ -489,7 +567,10 @@ class MokuStore:
                 "topic_summary": topic["summary"],
                 "opener_vibe": opener_vibe,
                 "alt_topics": alt_topics,
-                "streak_days": streak,
+                "streak_days": summary["streak_days"],
+                "total_practice_days": summary["total_practice_days"],
+                "last_practice_date": summary["last_practice_date"],
+                "last_practice_at": summary["last_practice_at"],
                 "pending_cards": len(pending_rows),
                 "review_cards": review,
             }
@@ -525,6 +606,64 @@ class MokuStore:
             updated = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
             self.write_notebook_md()
             return self._row_to_tip(updated)
+
+    def update_flashcard(
+        self,
+        card_id: str,
+        term: str | None = None,
+        meaning_zh: str | None = None,
+        context: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any] | None:
+        cid = str(card_id or "").strip()
+        if not cid:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
+            if row is None:
+                return None
+            new_native = _clean_text(term, max_len=160) if term is not None else str(row["native_way"])
+            if not new_native:
+                raise ValueError("term / native_way cannot be empty")
+            new_reason = _clean_text(meaning_zh, max_len=120) if meaning_zh is not None else str(row["reason"])
+            new_said = _clean_text(context, max_len=160) if context is not None else str(row["user_said"])
+            cur_kind = str(row["kind"] if "kind" in row.keys() and row["kind"] else "chinglish")
+            new_kind = str(kind).strip().lower() if kind is not None else cur_kind
+            if new_kind not in ("vocab", "stuck", "chinglish"):
+                new_kind = cur_kind
+            self._conn.execute(
+                "UPDATE tips SET user_said = ?, native_way = ?, reason = ?, kind = ? WHERE id = ?",
+                (new_said, new_native, new_reason, new_kind, cid),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM tips WHERE id = ?", (cid,)).fetchone()
+            self.write_notebook_md()
+            return self._row_to_tip(updated)
+
+    def delete_flashcard(self, card_id: str) -> bool:
+        cid = str(card_id or "").strip()
+        if not cid:
+            return False
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tips WHERE id = ?", (cid,))
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._conn.commit()
+                self.write_notebook_md()
+            return deleted
+
+    def read_vault_file(self, filename: str) -> str | None:
+        name = str(filename or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".md"):
+            return None
+        vault_root = self.vault_dir.resolve()
+        target = (vault_root / name).resolve()
+        if target.parent != vault_root or not target.is_file():
+            return None
+        try:
+            return target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
 
     def add_tip(
         self,
@@ -703,7 +842,12 @@ class MokuStore:
                     break
             return out
 
-    def finish_session(self, summary: str, mode: str = "audio") -> dict[str, Any]:
+    def finish_session(
+        self,
+        summary: str,
+        mode: str = "audio",
+        practice_date: str | None = None,
+    ) -> dict[str, Any]:
         clean_summary = _clean_text(summary, max_len=280)
         if not clean_summary:
             raise ValueError("summary is required")
@@ -711,15 +855,22 @@ class MokuStore:
         if clean_mode not in ("audio", "omni"):
             clean_mode = "audio"
 
-        today_str = dt.date.today().isoformat()
+        today_obj = _parse_date(practice_date) or dt.date.today()
+        today_str = today_obj.isoformat()
         now = _now_iso()
         with self._lock:
-            streak = int(self._get_meta_locked("streak_days") or 0)
+            stored_streak = max(0, int(self._get_meta_locked("streak_days") or 0))
             last_date = self._get_meta_locked("last_practice_date") or ""
-            if last_date != today_str:
-                streak += 1
+            total_raw = self._get_meta_locked("total_practice_days")
+            total_days = max(stored_streak, int(total_raw or 0)) if total_raw is not None else stored_streak
+
+            streak, is_new_day = compute_streak_on_practice(last_date, stored_streak, today=today_obj)
+            if is_new_day:
+                total_days += 1
                 self._set_meta_locked("streak_days", str(streak))
+                self._set_meta_locked("total_practice_days", str(total_days))
                 self._set_meta_locked("last_practice_date", today_str)
+            self._set_meta_locked("last_practice_at", now)
             cur = self._conn.execute(
                 """
                 INSERT INTO sessions (mode, summary, review_md_path, llm_notes, streak_days, created_at)
@@ -737,7 +888,11 @@ class MokuStore:
             self._conn.commit()
             self.write_notebook_md()
             row = self._conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            return self._row_to_session(row)
+            out = self._row_to_session(row)
+            out["total_practice_days"] = total_days
+            out["last_practice_date"] = today_str
+            out["last_practice_at"] = now
+            return out
 
     def update_session_llm_notes(self, session_id: int, llm_notes: str) -> None:
         if not llm_notes:
@@ -753,8 +908,7 @@ class MokuStore:
 
     def list_reviews(self) -> dict[str, Any]:
         with self._lock:
-            streak = int(self._get_meta_locked("streak_days") or 0)
-            last_date = self._get_meta_locked("last_practice_date") or ""
+            summary = self._streak_summary_locked()
             sessions = [
                 self._row_to_session(r)
                 for r in self._conn.execute("SELECT * FROM sessions ORDER BY id DESC LIMIT 30").fetchall()
@@ -775,8 +929,10 @@ class MokuStore:
             mastered_count = sum(1 for t in tips if t["mastered"])
             return {
                 "ok": True,
-                "streak_days": streak,
-                "last_practice_date": last_date,
+                "streak_days": summary["streak_days"],
+                "total_practice_days": summary["total_practice_days"],
+                "last_practice_date": summary["last_practice_date"],
+                "last_practice_at": summary["last_practice_at"],
                 "sessions_count": len(sessions),
                 "mastered_count": mastered_count,
                 "pending_count": len(tips) - mastered_count,

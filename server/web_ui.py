@@ -18,10 +18,13 @@ def render_index_html() -> str:
     --border: #D8CEC0;
     --ink: #18191C;
     --muted: #6C6862;
+    --charcoal: #2F3238;
     --flame: #E26236;
     --flame-soft: #F9E6DF;
     --sage: #369466;
     --sage-soft: #E1F2EA;
+    --danger: #C24844;
+    --danger-soft: #FBE9E8;
     --radius: 12px;
   }
   * { box-sizing: border-box; }
@@ -64,18 +67,30 @@ def render_index_html() -> str:
     border: 1px solid var(--border); background: var(--surface); color: var(--ink);
     padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
   }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn.primary { background: var(--flame); color: #fff; border-color: var(--flame); }
   .btn.sage { background: var(--sage); color: #fff; border-color: var(--sage); }
+  .btn.danger { background: var(--danger-soft); color: var(--danger); border-color: #E7B8B6; }
   .btn.small { padding: 5px 10px; font-size: 12px; }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { color: var(--ink); background: var(--surface); }
   input[type="text"], select {
     border: 1px solid var(--border); background: var(--card); color: var(--ink);
     padding: 9px 12px; border-radius: 8px; font-size: 14px;
   }
   input[type="text"] { flex: 1; min-width: 160px; }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .chip-group { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .chip.active { background: var(--charcoal); color: #FFFDF9; border-color: var(--charcoal); }
   table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); font-size: 14px; vertical-align: top; }
   th { background: var(--surface); font-size: 12px; color: var(--muted); font-weight: 600; }
   tr:last-child td { border-bottom: none; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .badge {
     display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
     background: var(--flame-soft); color: var(--flame);
@@ -97,14 +112,41 @@ def render_index_html() -> str:
   .toast {
     position: fixed; bottom: 20px; right: 20px; background: var(--ink); color: #fff;
     padding: 10px 16px; border-radius: 10px; font-size: 13px; opacity: 0; pointer-events: none;
-    transition: opacity 0.2s;
+    transition: opacity 0.2s; z-index: 60;
   }
   .toast.show { opacity: 1; }
   .vault-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .vault-pill { background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-family: ui-monospace, monospace; }
+  .vault-pill {
+    background: var(--surface); border: 1px solid var(--border); padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-family: ui-monospace, monospace;
+    color: var(--ink); cursor: pointer;
+  }
+  .vault-pill:hover { border-color: var(--flame); color: var(--flame); }
   .form-card { margin-top: 12px; }
   .mission-banner { background: #FFF8F4; border: 1px solid var(--flame); }
-  .err { color: #B23A36; font-size: 13px; margin-top: 8px; }
+  .err { color: var(--danger); font-size: 13px; margin-top: 8px; }
+  details.debug-box { margin-top: 14px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; }
+  details.debug-box summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(24, 25, 28, 0.42);
+    display: none; align-items: center; justify-content: center; padding: 18px; z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 680px; max-height: 82vh; overflow: auto;
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; box-shadow: 0 18px 48px rgba(24, 25, 28, 0.22);
+  }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .modal-body { margin-top: 14px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .field input[type="text"], .field select { width: 100%; }
+  .md-preview {
+    white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.6; background: var(--surface); padding: 14px;
+    border-radius: 8px; border: 1px solid var(--border); color: var(--ink);
+  }
 </style>
 </head>
 <body>
@@ -118,15 +160,19 @@ def render_index_html() -> str:
       </div>
     </div>
     <nav>
-      <button class="active" data-tab="review">Today &amp; Review</button>
-      <button data-tab="topics">Topics</button>
-      <button data-tab="pairing">Device Pairing</button>
+      <button class="active" data-tab="review">今日复盘</button>
+      <button data-tab="topics">练习话题</button>
+      <button data-tab="pairing">设备配对</button>
     </nav>
   </header>
 
   <section id="tab-review" class="panel active">
     <div class="kpis">
-      <div class="card"><div class="kpi-label">魂火连胜</div><div class="kpi-val flame" id="kpi-streak">0</div></div>
+      <div class="card">
+        <div class="kpi-label">魂火连胜</div>
+        <div class="kpi-val flame" id="kpi-streak">0</div>
+        <div class="muted" style="font-size:12px;margin-top:2px;" id="kpi-total-days">累计 0 天</div>
+      </div>
       <div class="card"><div class="kpi-label">已完成对话</div><div class="kpi-val" id="kpi-sessions">0</div></div>
       <div class="card"><div class="kpi-label">待复习短语</div><div class="kpi-val flame" id="kpi-pending">0</div></div>
       <div class="card"><div class="kpi-label">已掌握短语</div><div class="kpi-val sage" id="kpi-mastered">0</div></div>
@@ -134,7 +180,7 @@ def render_index_html() -> str:
 
     <div class="card form-card" style="margin-top:14px;">
       <div class="row" style="justify-content:space-between;">
-        <strong style="font-size:14px;">Obsidian / Markdown 导出目录</strong>
+        <strong style="font-size:14px;">Obsidian / Markdown 导出（点击就地预览）</strong>
         <button class="btn small" id="btn-refresh-review">刷新</button>
       </div>
       <div class="vault-list" id="vault-files"><span class="muted">暂无导出文件</span></div>
@@ -151,26 +197,41 @@ def render_index_html() -> str:
         <input type="text" id="tip-native" placeholder="单词 / 短语 / 地道表达 (e.g. pick-me-up)" required>
         <input type="text" id="tip-reason" placeholder="简短中文解释 (e.g. 提神饮品)">
         <input type="text" id="tip-said" placeholder="聊天原句 / 原话（可选）">
-        <button type="submit" class="btn primary">添加闪卡</button>
+        <button type="submit" class="btn primary" id="btn-add-tip">添加闪卡</button>
       </form>
     </div>
+
+    <div class="filter-bar">
+      <div class="chip-group" id="filter-status">
+        <button type="button" class="chip active" data-status="all">全部状态</button>
+        <button type="button" class="chip" data-status="pending">待复习</button>
+        <button type="button" class="chip" data-status="mastered">已掌握</button>
+      </div>
+      <div class="chip-group" id="filter-kind">
+        <button type="button" class="chip active" data-kind="all">全部类型</button>
+        <button type="button" class="chip" data-kind="vocab">生词</button>
+        <button type="button" class="chip" data-kind="stuck">卡壳</button>
+        <button type="button" class="chip" data-kind="chinglish">纠错</button>
+      </div>
+    </div>
+
     <table>
       <thead>
         <tr>
-          <th style="width:78px;">类型</th>
-          <th style="width:24%;">单词 / 地道表达</th>
-          <th style="width:26%;">中文解释</th>
+          <th style="width:68px;">类型</th>
+          <th style="width:23%;">单词 / 地道表达</th>
+          <th style="width:24%;">中文解释</th>
           <th>聊天情境 / 原话</th>
-          <th style="width:110px;">状态</th>
+          <th style="width:176px;">操作</th>
         </tr>
       </thead>
       <tbody id="tips-body"></tbody>
     </table>
 
-    <h2>最近聊天归档（按日期保留，按需查询）</h2>
+    <h2>最近 Moku 对话记录（含口播、停顿与已捕获表达）</h2>
     <div class="card form-card" style="margin-bottom:12px;">
       <form id="chatlog-form" class="row">
-        <input type="text" id="chatlog-q" placeholder="搜索最近聊天关键词（留空显示最近归档，如 coffee / decaf）">
+        <input type="text" id="chatlog-q" placeholder="搜索口播或已捕获表达关键词（留空显示最近归档，如 coffee / decaf）">
         <button type="submit" class="btn">按需查询</button>
       </form>
     </div>
@@ -182,7 +243,7 @@ def render_index_html() -> str:
 
   <section id="tab-topics" class="panel">
     <div class="card mission-banner">
-      <div class="kpi-label">今日主线话题 (Today's Mission)</div>
+      <div class="kpi-label">今日主线话题</div>
       <div style="font-size:19px;font-weight:700;margin-top:4px;" id="active-topic-title">-</div>
       <div class="muted" id="active-topic-summary" style="margin-top:4px;"></div>
     </div>
@@ -225,28 +286,82 @@ def render_index_html() -> str:
       <pre id="pair-cmd">-</pre>
     </div>
 
-    <h2>配对 JSON Payload</h2>
-    <div class="card">
-      <pre id="pair-json">-</pre>
-    </div>
-
-    <h2>板端快速测试命令（在板子 SSH 上执行）</h2>
-    <div class="card">
-      <pre>curl -sS -X POST http://127.0.0.1:18790/tools/set_moku_mood \\
+    <details class="debug-box">
+      <summary>调试信息：配对 Payload 与板端 SSH 快捷测试</summary>
+      <div style="margin-top:10px;">
+        <div class="kpi-label">配对 JSON Payload</div>
+        <pre id="pair-json">-</pre>
+        <div class="kpi-label" style="margin-top:14px;">板端 SSH 快捷测试命令</div>
+        <pre>curl -sS -X POST http://127.0.0.1:18790/tools/set_moku_mood \\
   -H "Content-Type: application/json" \\
   -d '{"mood":"cheer","phrase":"Nailed it!"}'</pre>
-    </div>
+      </div>
+    </details>
   </section>
 </div>
+
+<div class="modal-backdrop" id="edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <strong id="edit-modal-title">编辑闪卡</strong>
+      <button type="button" class="btn small ghost" id="btn-close-edit">关闭</button>
+    </div>
+    <form id="edit-form" class="modal-body">
+      <input type="hidden" id="edit-id">
+      <div class="field">
+        <label for="edit-kind">类型</label>
+        <select id="edit-kind">
+          <option value="vocab">生词短语</option>
+          <option value="stuck">卡壳表达</option>
+          <option value="chinglish">中式纠错</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="edit-term">单词 / 地道表达</label>
+        <input type="text" id="edit-term" required>
+      </div>
+      <div class="field">
+        <label for="edit-meaning">中文解释</label>
+        <input type="text" id="edit-meaning">
+      </div>
+      <div class="field">
+        <label for="edit-context">聊天情境 / 原话</label>
+        <input type="text" id="edit-context">
+      </div>
+      <div class="row" style="justify-content:flex-end;margin-top:14px;">
+        <button type="button" class="btn" id="btn-cancel-edit">取消</button>
+        <button type="submit" class="btn primary" id="btn-save-edit">保存修改</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="vault-modal" role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <strong id="vault-modal-title" style="font-family:ui-monospace,monospace;">-</strong>
+      <button type="button" class="btn small ghost" id="btn-close-vault">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="md-preview" id="vault-modal-content"></div>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
 const $ = (s) => document.querySelector(s);
+let allTips = [];
+let statusFilter = "all";
+let kindFilter = "all";
+
 const toast = (msg) => {
   const el = $("#toast");
   el.textContent = msg;
   el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 2000);
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
 };
 const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({
   "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
@@ -263,7 +378,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    $("#auth-err").textContent = "需要鉴权 Token，请在 Device Pairing 中填入正确的 MOKU_AUTH_TOKEN。";
+    $("#auth-err").textContent = "需要鉴权 Token，请在「设备配对」中填入正确的 MOKU_AUTH_TOKEN。";
   } else {
     $("#auth-err").textContent = "";
   }
@@ -271,25 +386,23 @@ async function api(path, opts = {}) {
   return data;
 }
 
-async function loadReviews() {
-  const data = await api("/api/reviews");
-  $("#kpi-streak").textContent = data.streak_days;
-  $("#kpi-sessions").textContent = data.sessions_count;
-  $("#kpi-pending").textContent = data.pending_count;
-  $("#kpi-mastered").textContent = data.mastered_count;
-
-  const vf = data.vault_files || [];
-  $("#vault-files").innerHTML = vf.length
-    ? vf.map(f => `<span class="vault-pill">${esc(f)}</span>`).join("")
-    : '<span class="muted">暂无导出文件</span>';
-
-  const tips = data.tips || [];
+function renderTipsTable() {
   const kindMeta = (k) => {
     if (k === "vocab") return { label: "生词", cls: "" };
     if (k === "stuck") return { label: "卡壳", cls: "muted" };
     return { label: "纠错", cls: "muted" };
   };
-  $("#tips-body").innerHTML = tips.map(t => {
+  const filtered = allTips.filter(t => {
+    if (statusFilter === "pending" && t.mastered) return false;
+    if (statusFilter === "mastered" && !t.mastered) return false;
+    if (kindFilter !== "all" && (t.kind || "chinglish") !== kindFilter) return false;
+    return true;
+  });
+  if (!filtered.length) {
+    $("#tips-body").innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:22px;">当前筛选下暂无词卡</td></tr>';
+    return;
+  }
+  $("#tips-body").innerHTML = filtered.map(t => {
     const km = kindMeta(t.kind || "chinglish");
     return `
     <tr>
@@ -298,9 +411,13 @@ async function loadReviews() {
       <td>${esc(t.meaning_zh || t.reason)}</td>
       <td class="muted">${esc(t.context || t.user_said)}</td>
       <td>
-        <button class="btn small ${t.mastered ? 'sage' : ''}" data-master="${esc(t.id)}" data-next="${t.mastered ? '0' : '1'}">
-          ${t.mastered ? '已掌握' : '标记掌握'}
-        </button>
+        <div class="actions">
+          <button class="btn small ${t.mastered ? 'sage' : ''}" data-master="${esc(t.id)}" data-next="${t.mastered ? '0' : '1'}">
+            ${t.mastered ? '已掌握' : '掌握'}
+          </button>
+          <button class="btn small" data-edit="${esc(t.id)}">编辑</button>
+          <button class="btn small danger" data-del="${esc(t.id)}">删除</button>
+        </div>
       </td>
     </tr>
   `;
@@ -308,14 +425,80 @@ async function loadReviews() {
 
   document.querySelectorAll("[data-master]").forEach(btn => {
     btn.onclick = async () => {
-      await api(`/api/flashcards/${encodeURIComponent(btn.dataset.master)}/master`, {
-        method: "POST",
-        body: JSON.stringify({ mastered: btn.dataset.next === "1" })
-      });
-      toast(btn.dataset.next === "1" ? "已标记掌握" : "已恢复复习");
-      loadReviews();
+      const sy = window.scrollY;
+      btn.disabled = true;
+      try {
+        await api(`/api/flashcards/${encodeURIComponent(btn.dataset.master)}/master`, {
+          method: "POST",
+          body: JSON.stringify({ mastered: btn.dataset.next === "1" })
+        });
+        toast(btn.dataset.next === "1" ? "已标记掌握" : "已恢复复习");
+        await loadReviews();
+        window.scrollTo(0, sy);
+      } catch (e) { toast(e.message); btn.disabled = false; }
     };
   });
+
+  document.querySelectorAll("[data-edit]").forEach(btn => {
+    btn.onclick = () => {
+      const card = allTips.find(x => x.id === btn.dataset.edit);
+      if (!card) return;
+      $("#edit-id").value = card.id;
+      $("#edit-kind").value = card.kind || "chinglish";
+      $("#edit-term").value = card.term || card.native_way || "";
+      $("#edit-meaning").value = card.meaning_zh || card.reason || "";
+      $("#edit-context").value = card.context || card.user_said || "";
+      $("#edit-modal").classList.add("open");
+    };
+  });
+
+  document.querySelectorAll("[data-del]").forEach(btn => {
+    btn.onclick = async () => {
+      const cid = btn.dataset.del;
+      if (btn.dataset.armed !== "1") {
+        btn.dataset.armed = "1";
+        btn.textContent = "确认删";
+        setTimeout(() => { if (btn.dataset.armed === "1") { btn.dataset.armed = "0"; btn.textContent = "删除"; } }, 3000);
+        return;
+      }
+      const sy = window.scrollY;
+      btn.disabled = true;
+      try {
+        await api(`/api/flashcards/${encodeURIComponent(cid)}/delete`, { method: "POST", body: "{}" });
+        toast("已删除词卡并同步 Obsidian");
+        await loadReviews();
+        window.scrollTo(0, sy);
+      } catch (e) { toast(e.message); btn.disabled = false; }
+    };
+  });
+}
+
+async function loadReviews() {
+  const data = await api("/api/reviews");
+  $("#kpi-streak").textContent = data.streak_days;
+  $("#kpi-total-days").textContent = `累计 ${data.total_practice_days ?? data.streak_days ?? 0} 天`;
+  $("#kpi-sessions").textContent = data.sessions_count;
+  $("#kpi-pending").textContent = data.pending_count;
+  $("#kpi-mastered").textContent = data.mastered_count;
+
+  const vf = data.vault_files || [];
+  $("#vault-files").innerHTML = vf.length
+    ? vf.map(f => `<button type="button" class="vault-pill" data-vault="${esc(f)}">${esc(f)}</button>`).join("")
+    : '<span class="muted">暂无导出文件</span>';
+
+  document.querySelectorAll("[data-vault]").forEach(pill => {
+    pill.onclick = async () => {
+      try {
+        const res = await api(`/api/vault/${encodeURIComponent(pill.dataset.vault)}`);
+        $("#vault-modal-title").textContent = res.filename;
+        $("#vault-modal-content").textContent = res.content;
+        $("#vault-modal").classList.add("open");
+      } catch (e) { toast(e.message); }
+    };
+  });
+
+  allTips = data.tips || [];
+  renderTipsTable();
 
   const sessions = data.sessions || [];
   $("#sessions-list").innerHTML = sessions.length
@@ -354,9 +537,12 @@ async function loadTopics(refresh = false) {
 
   document.querySelectorAll("[data-activate]").forEach(btn => {
     btn.onclick = async () => {
-      await api("/api/topics", { method: "POST", body: JSON.stringify({ action: "activate", topic_id: Number(btn.dataset.activate) }) });
-      toast("已切换今日话题");
-      loadTopics(false);
+      btn.disabled = true;
+      try {
+        await api("/api/topics", { method: "POST", body: JSON.stringify({ action: "activate", topic_id: Number(btn.dataset.activate) }) });
+        toast("已切换今日话题");
+        loadTopics(false);
+      } catch (e) { toast(e.message); btn.disabled = false; }
     };
   });
 }
@@ -376,11 +562,20 @@ async function loadChatLogs(q = "") {
   $("#chatlogs-list").innerHTML = logs.length
     ? logs.map(l => {
       const turns = (l.matched_turns && l.matched_turns.length ? l.matched_turns : (l.turns || [])).slice(-6);
-      const turnsHtml = turns.map(t => `
-        <div style="margin-top:4px;font-size:13px;">
-          <span class="muted">[${esc(t.speaker || "moku")}]</span> ${esc(t.text)}
+      const turnsHtml = turns.map(t => {
+        const spk = String(t.speaker || "moku").toLowerCase();
+        const tag = spk === "user_quote"
+          ? '<span class="badge" style="font-size:11px;">捕获原话</span>'
+          : (spk === "user" ? '<span class="badge ok" style="font-size:11px;">你</span>' : '<span class="muted">[Moku]</span>');
+        const gapBadge = (Number(t.gap_s || 0) >= 6)
+          ? ` <span class="badge muted" style="font-size:11px;">停顿 ${Number(t.gap_s).toFixed(1)}s</span>`
+          : "";
+        return `
+        <div style="margin-top:5px;font-size:13px;">
+          ${tag}${gapBadge} ${esc(t.text)}
         </div>
-      `).join("");
+      `;
+      }).join("");
       return `
         <div class="card session-item">
           <div class="row" style="justify-content:space-between;">
@@ -389,7 +584,7 @@ async function loadChatLogs(q = "") {
               <span class="badge muted" style="margin-left:4px;">${esc(l.mode)}</span>
               <strong style="margin-left:6px;">${esc(l.topic || l.session_key)}</strong>
             </div>
-            <span class="muted">${(l.turns || []).length} 句</span>
+            <span class="muted">${(l.turns || []).length} 条</span>
           </div>
           <div style="margin-top:6px;">${turnsHtml}</div>
         </div>
@@ -397,6 +592,55 @@ async function loadChatLogs(q = "") {
     }).join("")
     : '<div class="card muted">未找到匹配的聊天归档记录。</div>';
 }
+
+document.querySelectorAll("#filter-status .chip").forEach(ch => {
+  ch.onclick = () => {
+    document.querySelectorAll("#filter-status .chip").forEach(x => x.classList.remove("active"));
+    ch.classList.add("active");
+    statusFilter = ch.dataset.status;
+    renderTipsTable();
+  };
+});
+document.querySelectorAll("#filter-kind .chip").forEach(ch => {
+  ch.onclick = () => {
+    document.querySelectorAll("#filter-kind .chip").forEach(x => x.classList.remove("active"));
+    ch.classList.add("active");
+    kindFilter = ch.dataset.kind;
+    renderTipsTable();
+  };
+});
+
+const closeEdit = () => $("#edit-modal").classList.remove("open");
+const closeVault = () => $("#vault-modal").classList.remove("open");
+$("#btn-close-edit").onclick = closeEdit;
+$("#btn-cancel-edit").onclick = closeEdit;
+$("#btn-close-vault").onclick = closeVault;
+$("#edit-modal").onclick = (ev) => { if (ev.target === $("#edit-modal")) closeEdit(); };
+$("#vault-modal").onclick = (ev) => { if (ev.target === $("#vault-modal")) closeVault(); };
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { closeEdit(); closeVault(); } });
+
+$("#edit-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const btn = $("#btn-save-edit");
+  const sy = window.scrollY;
+  btn.disabled = true;
+  try {
+    const cid = $("#edit-id").value;
+    await api(`/api/flashcards/${encodeURIComponent(cid)}/update`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: $("#edit-kind").value,
+        term: $("#edit-term").value,
+        meaning_zh: $("#edit-meaning").value,
+        context: $("#edit-context").value,
+      })
+    });
+    closeEdit();
+    toast("词卡已更新并同步 Obsidian");
+    await loadReviews();
+    window.scrollTo(0, sy);
+  } catch (e) { toast(e.message); } finally { btn.disabled = false; }
+};
 
 document.querySelectorAll("nav button").forEach(btn => {
   btn.onclick = () => {
@@ -414,20 +658,31 @@ document.querySelectorAll("nav button").forEach(btn => {
 });
 
 $("#btn-refresh-review").onclick = () => {
+  const btn = $("#btn-refresh-review");
+  btn.disabled = true;
   Promise.all([loadReviews(), loadChatLogs($("#chatlog-q").value || "")])
     .then(() => toast("已刷新"))
-    .catch(e => toast(e.message));
+    .catch(e => toast(e.message))
+    .finally(() => { btn.disabled = false; });
 };
 $("#chatlog-form").onsubmit = (ev) => {
   ev.preventDefault();
-  loadChatLogs($("#chatlog-q").value || "").then(() => toast("已更新聊天归档")).catch(e => toast(e.message));
+  loadChatLogs($("#chatlog-q").value || "").then(() => toast("已更新对话记录")).catch(e => toast(e.message));
 };
 $("#btn-fetch-hn").onclick = () => {
-  toast("正在拉取 Hacker News...");
-  loadTopics(true).then(() => toast("已更新 HN 话题")).catch(e => toast(e.message));
+  const btn = $("#btn-fetch-hn");
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "拉取中...";
+  loadTopics(true)
+    .then(() => toast("已更新 HN 话题"))
+    .catch(e => toast(e.message))
+    .finally(() => { btn.disabled = false; btn.textContent = prev; });
 };
 $("#tip-form").onsubmit = async (ev) => {
   ev.preventDefault();
+  const btn = $("#btn-add-tip");
+  btn.disabled = true;
   try {
     const kind = $("#tip-kind").value;
     if (kind === "chinglish") {
@@ -453,8 +708,8 @@ $("#tip-form").onsubmit = async (ev) => {
     }
     $("#tip-said").value = ""; $("#tip-native").value = ""; $("#tip-reason").value = "";
     toast("已添加到闪卡和 Obsidian");
-    loadReviews();
-  } catch (e) { toast(e.message); }
+    await loadReviews();
+  } catch (e) { toast(e.message); } finally { btn.disabled = false; }
 };
 $("#topic-form").onsubmit = async (ev) => {
   ev.preventDefault();

@@ -68,9 +68,11 @@ class TestMokuServerMVP(unittest.TestCase):
     def test_web_ui_and_health(self) -> None:
         code, html = self._get("/")
         self.assertEqual(code, 200)
-        self.assertIn("Today &amp; Review", html)
-        self.assertIn("Topics", html)
-        self.assertIn("Device Pairing", html)
+        self.assertIn("今日复盘", html)
+        self.assertIn("练习话题", html)
+        self.assertIn("设备配对", html)
+        self.assertIn("vault-modal", html)
+        self.assertIn("edit-modal", html)
 
         code, raw = self._get("/health")
         self.assertEqual(code, 200)
@@ -307,6 +309,115 @@ class TestMokuServerMVP(unittest.TestCase):
         finally:
             srv.stop()
             tmp2.cleanup()
+
+    def test_true_streak_break_total_days_and_vocab_filter(self) -> None:
+        from llm import extract_vocab_cards_from_turns, is_low_value_vocab_term
+
+        store = self.server.store
+        s1 = store.finish_session("Day 1", mode="audio", practice_date="2026-12-20")
+        self.assertEqual(s1["streak_days"], 1)
+        self.assertEqual(s1["total_practice_days"], 1)
+
+        s2 = store.finish_session("Day 2", mode="audio", practice_date="2026-12-21")
+        self.assertEqual(s2["streak_days"], 2)
+        self.assertEqual(s2["total_practice_days"], 2)
+
+        # Gap of 3 days resets streak to 1, while total_practice_days keeps counting up to 3
+        s3 = store.finish_session("Day 5", mode="omni", practice_date="2026-12-24")
+        self.assertEqual(s3["streak_days"], 1)
+        self.assertEqual(s3["total_practice_days"], 3)
+
+        # If last_practice_date is far in the past vs today, health() dynamically reports streak_days=0
+        old_date = (dt.date.today() - dt.timedelta(days=5)).isoformat()
+        with store._lock:
+            store._set_meta_locked("last_practice_date", old_date)
+            store._set_meta_locked("streak_days", "4")
+            store._conn.commit()
+        h = store.health()
+        self.assertEqual(h["streak_days"], 0)
+        self.assertGreaterEqual(h["total_practice_days"], 3)
+
+        # Low-value vocab filter drops trivial words like 'mini' and keeps idioms
+        self.assertTrue(is_low_value_vocab_term("mini"))
+        self.assertTrue(is_low_value_vocab_term("OK"))
+        self.assertFalse(is_low_value_vocab_term("pick-me-up"))
+        self.assertFalse(is_low_value_vocab_term("cozy vibe"))
+
+        fake_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                [
+                                    {"term": "mini", "meaning_zh": "小型的", "context": "What's mini?", "kind": "vocab"},
+                                    {"term": "pick-me-up", "meaning_zh": "提神饮品", "context": "Need a pick-me-up.", "kind": "vocab"},
+                                ]
+                            )
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return fake_body
+
+        with mock.patch("llm.urllib.request.urlopen", return_value=_FakeResp()):
+            cards = extract_vocab_cards_from_turns(
+                turns=[{"speaker": "moku", "text": "Need a pick-me-up?", "gap_s": 7.5}],
+                base_url="https://api.example/v1",
+                api_key="sk-test",
+                model="mock",
+            )
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["term"], "pick-me-up")
+
+    def test_flashcard_edit_delete_vault_preview_and_daily_denoise(self) -> None:
+        # Add a custom card, edit it, preview vault, and confirm daily review excludes untouched seed cards
+        code, added = self._post(
+            "/api/vocab_cards",
+            {"term": "wind down", "meaning_zh": "放松", "context": "I wind down after work.", "kind": "vocab"},
+        )
+        self.assertEqual(code, 200)
+        cid = added["card"]["id"]
+
+        code, upd = self._post(
+            f"/api/flashcards/{cid}/update",
+            {"term": "wind down", "meaning_zh": "下班后放松休息", "context": "Time to wind down.", "kind": "vocab"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(upd["flashcard"]["meaning_zh"], "下班后放松休息")
+
+        # Finish a session today -> daily markdown includes today's new card, NOT untouched seed card_02
+        code, fin = self._post("/api/sessions/finish", {"summary": "Evening wind-down chat", "mode": "audio"})
+        self.assertEqual(code, 200)
+        today_name = f"{dt.date.today().isoformat()}-moku-english.md"
+
+        code, vraw = self._get(f"/api/vault/{today_name}")
+        self.assertEqual(code, 200)
+        vdata = json.loads(vraw)
+        self.assertIn("wind down", vdata["content"])
+        self.assertNotIn("I'll get back to you soon.", vdata["content"])
+
+        # Path traversal rejected strictly
+        code_bad, _ = self._get("/api/vault/..%2F..%2Fetc%2Fpasswd")
+        self.assertEqual(code_bad, 404)
+
+        # Delete removes card from DB and notebook
+        code, d_res = self._post(f"/api/flashcards/{cid}/delete", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(d_res["deleted_id"], cid)
+        code, nb_raw = self._get("/api/vault/chinglish-notebook.md")
+        self.assertEqual(code, 200)
+        self.assertNotIn("wind down", json.loads(nb_raw)["content"])
 
 
 if __name__ == "__main__":

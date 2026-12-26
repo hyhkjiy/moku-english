@@ -22,7 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge import MokuBridgeServer
-from moku3d_view import Moku3DController
+from moku3d_view import Moku3DController, ST_SLEEPING
 from o5_runner import O5Runner, read_system_volume
 from server_client import DeviceServerClient
 from state import MokuState, SPEED_DESCS, SPEED_LABELS, SPEED_TAGS, VALID_MOODS
@@ -84,6 +84,27 @@ RECT_SPD_NORMAL = (234, 252, 174, 68)
 RECT_SPD_FAST = (422, 252, 174, 68)
 RECT_CTRL_LEFT = (24, 396, 200, 68)
 RECT_CTRL_DONE = (240, 396, 376, 68)
+
+MOOD_LABELS_ZH = {
+    "happy": "开心",
+    "cheer": "欢呼",
+    "flame_up": "燃起来",
+    "ok": "淡定",
+    "blush": "害羞",
+    "hug": "抱抱",
+    "sorry": "纠错中",
+    "confused": "疑惑",
+    "curious": "好奇",
+    "dizzy": "头晕",
+    "cry": "委屈",
+    "angry": "生气",
+    "working": "记笔记",
+    "speaking": "说话中",
+    "listening": "聆听中",
+    "thanks": "致谢",
+    "sleepy": "犯困",
+    "melt": "融化中",
+}
 
 
 def in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
@@ -566,6 +587,9 @@ class MokuDeviceApp:
         self.canvas = image.Image(W, H, image.Format.FMT_RGB888)
 
         self._stop_requested = False
+        self._stop_event = threading.Event()
+        self._sync_wakeup = threading.Event()
+        self._prev_mode = "desk"
         self._was_pressed = False
         self._press_pos = (0, 0)
         self._pressed_btn: str | None = None
@@ -594,9 +618,46 @@ class MokuDeviceApp:
         self._frame_next_at = 0.0
         self._card_swipe = CardSwipeController(stride=CARD_STRIDE)
         self._card_img_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._card_toast_text = ""
+        self._card_toast_until = 0.0
 
     def _request_stop(self, _signum=None, _frame=None) -> None:
         self._stop_requested = True
+        self._stop_event.set()
+        self._sync_wakeup.set()
+
+    def _sync_loop(self) -> None:
+        """Background sync worker with exponential backoff; skips full sync during active voice sessions."""
+        backoff_s = 15.0
+        first_run = True
+        while not self._stop_event.is_set():
+            if not first_run:
+                woke = self._sync_wakeup.wait(timeout=wait_s)
+                self._sync_wakeup.clear()
+                if self._stop_event.is_set():
+                    break
+                if woke:
+                    backoff_s = 15.0
+            first_run = False
+            snap_pre = self.state.snapshot()
+            if snap_pre.get("mode") == "session":
+                wait_s = 15.0
+                continue
+            try:
+                self.state.sync_from_server()
+            except Exception:
+                pass
+            snap_post = self.state.snapshot()
+            status = str(snap_post.get("sync_status") or "local_only")
+            if status == "local_only":
+                wait_s = 300.0
+                backoff_s = 15.0
+            elif status == "synced" and int(snap_post.get("outbox_pending") or 0) == 0:
+                wait_s = 300.0
+                backoff_s = 15.0
+            else:
+                wait_s = backoff_s
+                backoff_s = min(120.0, backoff_s * 2.0)
 
     def _hit_button(
         self,
@@ -693,8 +754,17 @@ class MokuDeviceApp:
             if int(card.get("total") or 0) > 1:
                 self._card_swipe.animate_step(1, time.monotonic())
         elif btn == "master":
-            self._card_swipe.reset()
-            self.state.master_current_flashcard()
+            res = self.state.master_current_flashcard()
+            if res.get("all_mastered"):
+                self._card_swipe.reset()
+                self._card_toast_text = ""
+                self._card_toast_until = 0.0
+            else:
+                now_m = time.monotonic()
+                self._card_swipe.animate_step(1, now_m)
+                rem = int(res.get("pending_count") or 0)
+                self._card_toast_text = f"已记住！剩余 {rem} 张"
+                self._card_toast_until = now_m + 1.6
         elif btn == "chat_card":
             self._card_swipe.reset()
             card = self.state.current_flashcard()
@@ -821,7 +891,8 @@ class MokuDeviceApp:
         vol = int(snap.get("volume", 76))
         vol_txt = "静音" if vol == 0 else f"{vol}%"
         spd_lbl = snap.get("speed_label") or "正常"
-        return f"{vol_txt} · {spd_lbl}"
+        suffix = "*" if (snap.get("mode") == "session" and snap.get("speed_dirty_in_session")) else ""
+        return f"{vol_txt} · {spd_lbl}{suffix}"
 
     def _draw_moku_stage(
         self,
@@ -853,14 +924,37 @@ class MokuDeviceApp:
         canvas = self.canvas
         canvas.draw_rect(0, 0, W, H, c["bg"], thickness=-1)
 
-        # Top bar
-        dot_color = c["sage"] if snap.get("server_synced") else c["flame"]
+        # Top bar (5-state honest sync indicator)
+        sync_status = str(snap.get("sync_status") or ("synced" if snap.get("server_synced") else "offline"))
+        outbox_pending = int(snap.get("outbox_pending") or 0)
+        if sync_status == "synced":
+            dot_color = c["sage"]
+            sync_tag = ""
+        elif sync_status == "auth_error":
+            dot_color = c["danger"]
+            sync_tag = " · Token错"
+        elif sync_status == "pending":
+            dot_color = c["flame"]
+            sync_tag = f" · 待同步{outbox_pending}"
+        elif sync_status == "offline":
+            dot_color = c["flame"]
+            sync_tag = " · 离线"
+        else:
+            dot_color = c["muted"]
+            sync_tag = ""
         canvas.draw_circle(24, 23, 7, dot_color, thickness=-1)
         mood = snap["mood"]
+        fstatus = str(snap.get("flame_status") or "new")
+        if fstatus == "melting":
+            mood_zh = "融化中"
+        elif fstatus == "dim" and mood in ("happy", "ok"):
+            mood_zh = "犯困"
+        else:
+            mood_zh = MOOD_LABELS_ZH.get(mood, "在线")
         streak = snap["streak_days"]
         pending = snap["pending_count"]
-        header_left = f"Moku · {mood}   连胜 {streak}天"
-        canvas.draw_string(38, 12, header_left, c["ink"], scale=0.60, wrap=False)
+        header_left = f"Moku · {mood_zh}  连胜{streak}天{sync_tag}"
+        canvas.draw_string(38, 12, header_left, c["ink"], scale=0.58 if sync_tag else 0.60, wrap=False)
 
         pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
         self._draw_button(RECT_CTRL_PILL_DESK, self._pill_label(snap), pill_fill, c["ink"], border=c["border"], scale=0.54)
@@ -871,16 +965,22 @@ class MokuDeviceApp:
         # 3D Liquid Moku (or fallback PNG sprite)
         self._draw_moku_stage(snap, now)
 
-        # Phrase bubble
-        self._draw_bubble(snap["phrase"] or "")
+        # Phrase bubble (reflect 24h/48h flame decay when showing default idle copy)
+        desk_phrase = snap["phrase"] or ""
+        if desk_phrase == "Tap for a quick flashcard":
+            if fstatus == "melting":
+                desk_phrase = "Feed me English!"
+            elif fstatus == "dim":
+                desk_phrase = "Miss our chat..."
+        self._draw_bubble(desk_phrase)
 
         # Bottom action buttons
         audio_fill = c["charcoal_press"] if self._pressed_btn == "audio" else c["charcoal"]
         omni_fill = c["charcoal_press"] if self._pressed_btn == "omni" else c["charcoal"]
         card_fill = c["flame_press"] if self._pressed_btn == "open_card" else c["flame"]
 
-        self._draw_button(RECT_BTN_AUDIO, "闲聊 Audio", audio_fill, c["white"], scale=0.72)
-        self._draw_button(RECT_BTN_OMNI, "看物 Omni", omni_fill, c["white"], scale=0.72)
+        self._draw_button(RECT_BTN_AUDIO, "语伴闲聊", audio_fill, c["white"], scale=0.72)
+        self._draw_button(RECT_BTN_OMNI, "拍物开聊", omni_fill, c["white"], scale=0.72)
         self._draw_button(RECT_BTN_CARD, f"闪卡 ({pending})", card_fill, c["white"], scale=0.72)
         self._draw_card_capture_fx(now)
 
@@ -1089,9 +1189,9 @@ class MokuDeviceApp:
             short_pt = pt if len(pt) <= 14 else pt[:12].rstrip() + "…"
             mode_label = f"词卡复盘 · {short_pt}" if phase == "active" else f"连接词卡 · {short_pt}"
         elif phase == "active":
-            mode_label = "Omni 看物" if is_omni else "Audio 对话中"
+            mode_label = "拍物开聊" if is_omni else "语伴对话中"
         else:
-            mode_label = "Omni 视频连接中..." if is_omni else "Audio 连接中..."
+            mode_label = "拍物连接中..." if is_omni else "语伴连接中..."
         canvas.draw_string(38, 12, f"{mode_label}  {elapsed}", c["ink"], scale=0.60, wrap=False)
 
         pill_fill = c["surface_press"] if self._pressed_btn == "open_controls" else c["surface"]
@@ -1192,7 +1292,12 @@ class MokuDeviceApp:
 
         # Speed section
         canvas.draw_string(cx + 24, div_y + 14, "语速", c["ink"], scale=0.64, wrap=False)
-        spd_hint = '下轮自动生效 · 英文说 "Speak slower"' if in_session else "开聊时自动注入人设节奏"
+        if in_session and dirty:
+            spd_hint = '待同步 · 英文说 "Speak slower" 立即生效'
+        elif in_session:
+            spd_hint = '已同步 · 英文说 "Speak slower" 可直调'
+        else:
+            spd_hint = "开聊时自动注入人设节奏"
         shw, _ = _text_size(self.image, spd_hint, 0.50)
         canvas.draw_string(cx + cw - shw - 24, div_y + 18, spd_hint, c["flame"] if (in_session and dirty) else c["muted"], scale=0.50, wrap=False)
 
@@ -1212,7 +1317,7 @@ class MokuDeviceApp:
 
         desc = SPEED_DESCS.get(speed, "")
         if in_session and dirty:
-            desc = "已切换，下轮对话自动生效（也可左下重连）"
+            desc = "待同步：下次互动自动带入，或点左下重连立即生效"
         _draw_centered_text(canvas, self.image, center_x, cy + 282, desc, c["muted"], 0.56)
 
         # Bottom action buttons
@@ -1367,6 +1472,13 @@ class MokuDeviceApp:
         if cur_x + cw > 0 and cur_x < W:
             self._blit_card_clipped(self._render_card_surface(card), cur_x, cy)
 
+        if self._card_toast_text and cur_now < self._card_toast_until:
+            tw_t, _ = _text_size(self.image, self._card_toast_text, 0.56)
+            bw_t = min(W - 40, max(168, tw_t + 32))
+            bx_t = (W - bw_t) // 2
+            _draw_box(canvas, (bx_t, cy + 12, bw_t, 34), c["sage"], border=c["ink"], border_w=2)
+            _draw_centered_text(canvas, self.image, W // 2, cy + 18, self._card_toast_text, c["white"], 0.56)
+
         chat_fill = c["flame_press"] if self._pressed_btn == "chat_card" else c["flame"]
         master_fill = c["sage_press"] if self._pressed_btn == "master" else c["sage"]
         next_fill = c["surface_press"] if self._pressed_btn == "next" else c["surface"]
@@ -1382,9 +1494,9 @@ class MokuDeviceApp:
         self.bridge.start()
         print(f"[moku] bridge listening on http://{self.bridge.address[0]}:{self.bridge.address[1]}", flush=True)
 
-        # Non-blocking initial sync from Moku Server
+        # Non-blocking background sync worker with exponential backoff
         if self.server_client.configured:
-            threading.Thread(target=self.state.sync_from_server, name="moku-sync", daemon=True).start()
+            threading.Thread(target=self._sync_loop, name="moku-sync", daemon=True).start()
 
         target_dt = 0.040  # ~25 FPS ceiling for smooth 3D liquid Moku
         fps_win_start = time.monotonic()
@@ -1422,6 +1534,9 @@ class MokuDeviceApp:
                         self.moku3d._shear_vel += 4.5
 
                 mode_cur = snap_cur["mode"]
+                if self._prev_mode == "session" and mode_cur != "session":
+                    self._sync_wakeup.set()
+                self._prev_mode = mode_cur
                 ctrl_open = bool(snap_cur.get("controls_open", False))
                 on_stage_view = (not ctrl_open) and (mode_cur in ("desk", "session"))
                 on_flashcard_view = (not ctrl_open) and (mode_cur == "flashcard")
@@ -1522,6 +1637,15 @@ class MokuDeviceApp:
 
                 if snap.get("mode") == "session":
                     frame_dt = 0.075 if snap.get("session_mode") == "omni" else 0.055
+                elif (
+                    snap.get("mode") == "desk"
+                    and not snap.get("controls_open")
+                    and not pressed
+                    and self.moku3d.available
+                    and self.moku3d._last_state == ST_SLEEPING
+                ):
+                    # Drop to ~8 FPS while sleeping/melting on desk to cut idle CPU heat
+                    frame_dt = 0.125
                 else:
                     frame_dt = target_dt
                 sleep_s = frame_dt - (now - t0)
@@ -1532,6 +1656,8 @@ class MokuDeviceApp:
             traceback.print_exc()
             return 1
         finally:
+            self._stop_event.set()
+            self._sync_wakeup.set()
             self.o5_runner.stop()
             self.bridge.stop()
             clear_busy()
