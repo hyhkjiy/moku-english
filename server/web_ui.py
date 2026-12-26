@@ -96,6 +96,7 @@ def render_index_html() -> str:
     background: var(--flame-soft); color: var(--flame);
   }
   .badge.ok { background: var(--sage-soft); color: var(--sage); }
+  .badge.flame { background: var(--flame-soft); color: var(--flame); }
   .badge.muted { background: var(--surface); color: var(--muted); }
   .topic-card {
     display: flex; justify-content: space-between; align-items: center; gap: 14px;
@@ -255,8 +256,8 @@ def render_index_html() -> str:
 
     <div class="card form-card">
       <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <strong style="font-size:14px;">添加自定义话题或拉取免费 HN 热门</strong>
-        <button class="btn" id="btn-fetch-hn">刷新 HN 英文话题</button>
+        <strong style="font-size:14px;">添加自定义话题或同步外部话题源</strong>
+        <button class="btn" id="btn-fetch-hn">同步 Riffle / HN 话题</button>
       </div>
       <form id="topic-form" class="row">
         <input type="text" id="topic-title" placeholder="输入英文话题标题..." required>
@@ -588,6 +589,21 @@ async function loadReviews() {
     : '<div class="card muted">还没有会话记录，在板子上完成一次对话后会自动写入这里和 Obsidian vault。</div>';
 }
 
+function renderTopicBadges(t) {
+  const srcMap = {
+    riffle: { label: "Riffle 简报", cls: "flame" },
+    hn: { label: "HN 热门", cls: "muted" },
+    custom: { label: "自定义", cls: "ok" },
+    builtin: { label: "内置精选", cls: "muted" },
+  };
+  const info = srcMap[t.source] || { label: esc(t.source || "话题"), cls: "muted" };
+  if (t.active) {
+    const extra = t.source === "riffle" ? ` <span class="badge flame">Riffle 简报</span>` : "";
+    return `<span class="badge ok">今日主线</span>${extra}`;
+  }
+  return `<span class="badge ${info.cls}">${info.label}</span>`;
+}
+
 async function loadTopics(refresh = false) {
   const data = await api(refresh ? "/api/topics?refresh=1" : "/api/topics");
   const list = data.topics || [];
@@ -599,10 +615,10 @@ async function loadTopics(refresh = false) {
     <div class="topic-card ${t.active ? 'active' : ''}">
       <div>
         <div>
-          <span class="badge ${t.active ? 'ok' : 'muted'}">${t.active ? '今日主线' : esc(t.source)}</span>
+          ${renderTopicBadges(t)}
           <strong style="margin-left:8px;">${esc(t.title)}</strong>
         </div>
-        <div class="muted" style="margin-top:4px;">${esc(t.summary)} ${t.url ? `· <a href="${esc(t.url)}" target="_blank" rel="noopener">链接</a>` : ""}</div>
+        <div class="muted" style="margin-top:4px;">${esc(t.summary)} ${t.url ? `· <a href="${esc(t.url)}" target="_blank" rel="noopener">原文 ↗</a>` : ""}</div>
       </div>
       ${t.active ? '' : `<button class="btn small" data-activate="${t.id}">设为主线</button>`}
     </div>
@@ -618,6 +634,7 @@ async function loadTopics(refresh = false) {
       } catch (e) { toast(e.message); btn.disabled = false; }
     };
   });
+  return data;
 }
 
 async function loadPairing() {
@@ -746,9 +763,15 @@ $("#btn-fetch-hn").onclick = () => {
   const btn = $("#btn-fetch-hn");
   const prev = btn.textContent;
   btn.disabled = true;
-  btn.textContent = "拉取中...";
+  btn.textContent = "同步中...";
   loadTopics(true)
-    .then(() => toast("已更新 HN 话题"))
+    .then((data) => {
+      if (data && data.source_used === "riffle") {
+        toast(`已同步 Riffle 今日简报话题（${data.fetched_count || 0} 条）`);
+      } else {
+        toast("已更新 HN 英文话题");
+      }
+    })
     .catch(e => toast(e.message))
     .finally(() => { btn.disabled = false; btn.textContent = prev; });
 };

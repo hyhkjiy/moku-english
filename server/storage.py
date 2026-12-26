@@ -259,6 +259,15 @@ class MokuStore:
                 (item["title"], item["summary"], item["url"], item["source"], 1 if (not has_active and idx == 0) else 0, ts),
             )
 
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            return self._get_meta_locked(key)
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._set_meta_locked(key, value)
+            self._conn.commit()
+
     def _get_meta_locked(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return str(row[0]) if row is not None else None
@@ -642,10 +651,10 @@ class MokuStore:
         last_id = recent[-1] if recent else None
         opener_idx = int(self._get_meta_locked("opener_idx") or 0)
 
-        # Respect a newly activated custom topic if it wasn't just served
+        # Respect a newly activated custom or Riffle brief topic if it wasn't just served
         chosen = None
         active_row = self._conn.execute("SELECT * FROM topics WHERE active = 1 ORDER BY id DESC LIMIT 1").fetchone()
-        if active_row is not None and active_row["source"] == "custom" and int(active_row["id"]) != last_id:
+        if active_row is not None and active_row["source"] in ("custom", "riffle") and int(active_row["id"]) != last_id:
             chosen = active_row
 
         if chosen is None:
@@ -655,9 +664,15 @@ class MokuStore:
                 # Reset rotation window while avoiding immediate back-to-back repeat
                 pool = [r for r in all_rows if int(r["id"]) != last_id] or list(all_rows)
                 recent = [last_id] if last_id is not None else []
-            # Favor custom & HN topics softly, then deterministic spread across builtins
-            custom_hn = [r for r in pool if r["source"] in ("custom", "hn")]
-            pick_pool = custom_hn if (custom_hn and opener_idx % 2 == 1) else pool
+            # Favor fresh Riffle brief topics first, then custom/HN topics, with builtin spread
+            riffle_pool = [r for r in pool if r["source"] == "riffle"]
+            custom_hn = [r for r in pool if r["source"] in ("riffle", "custom", "hn")]
+            if riffle_pool and opener_idx % 3 != 2:
+                pick_pool = riffle_pool
+            elif custom_hn and opener_idx % 2 == 1:
+                pick_pool = custom_hn
+            else:
+                pick_pool = pool
             chosen = pick_pool[opener_idx % len(pick_pool)]
 
         chosen_id = int(chosen["id"])
@@ -707,6 +722,8 @@ class MokuStore:
                 "ok": True,
                 "topic": topic["title"],
                 "topic_summary": topic["summary"],
+                "topic_source": topic["source"],
+                "topic_url": topic["url"],
                 "opener_vibe": opener_vibe,
                 "alt_topics": alt_topics,
                 "streak_days": summary["streak_days"],
@@ -1168,8 +1185,12 @@ class MokuStore:
                 source = _clean_text(item.get("source") or "hn", max_len=24)
                 self._conn.execute(
                     """
-                    INSERT OR IGNORE INTO topics (title, summary, url, source, active, created_at)
+                    INSERT INTO topics (title, summary, url, source, active, created_at)
                     VALUES (?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(title) DO UPDATE SET
+                        summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE topics.summary END,
+                        url = CASE WHEN excluded.url != '' THEN excluded.url ELSE topics.url END,
+                        source = CASE WHEN topics.source = 'custom' THEN topics.source ELSE excluded.source END
                     """,
                     (title, summary, url, source, now),
                 )

@@ -541,6 +541,207 @@ class TestMokuServerMVP(unittest.TestCase):
         self.assertTrue(fc4["mastered"])
         self.assertFalse(fc4["is_due"])
 
+    def test_riffle_config_resolution_and_brief_topic_builder(self) -> None:
+        from topics import build_riffle_topics_from_brief, resolve_riffle_config, strip_social_noise
+
+        # Zero-config open-source clone without ../riffle/.env -> gracefully inactive
+        cfg_empty = resolve_riffle_config(repo_root=self.root / "moku-clone", env={})
+        self.assertEqual(cfg_empty.get("base_url", ""), "")
+        self.assertIn("hn", cfg_empty["sources"])
+
+        # Sibling ../riffle/.env auto-discovery + opt-out via MOKU_TOPIC_SOURCES=hn
+        sibling_env = self.root / "riffle" / ".env"
+        sibling_env.parent.mkdir(parents=True, exist_ok=True)
+        sibling_env.write_text(
+            "RIFFLE_URL=https://riffle.example.com/\n"
+            "CF_ACCESS_CLIENT_ID=id_123\n"
+            "CF_ACCESS_CLIENT_SECRET=sec_456\n",
+            encoding="utf-8",
+        )
+        moku_dir = self.root / "moku-english"
+        moku_dir.mkdir(parents=True, exist_ok=True)
+        cfg_auto = resolve_riffle_config(repo_root=moku_dir, env={})
+        self.assertEqual(cfg_auto["base_url"], "https://riffle.example.com")
+        self.assertEqual(cfg_auto["client_id"], "id_123")
+        self.assertEqual(cfg_auto["client_secret"], "sec_456")
+
+        cfg_hn_only = resolve_riffle_config(repo_root=moku_dir, env={"MOKU_TOPIC_SOURCES": "hn"})
+        self.assertNotIn("base_url", cfg_hn_only)
+
+        # Unpaired CF Access credential fails closed
+        cfg_unpaired = resolve_riffle_config(
+            repo_root=self.root / "isolated",
+            env={"RIFFLE_URL": "https://riffle.example.com", "CF_ACCESS_CLIENT_ID": "only_id"},
+        )
+        self.assertNotIn("base_url", cfg_unpaired)
+
+        # Social noise cleaning + cluster editorial upgrade
+        self.assertEqual(
+            strip_social_noise("@foo 卧槽！！独立开发者把 Alma 全开源了🤣 https://t.co/abc"),
+            "独立开发者把 Alma 全开源了",
+        )
+
+        brief_payload = {
+            "available": True,
+            "schema_version": 1,
+            "date": "2026-12-26",
+            "summary": "Agent orchestration & Guardrails brief.",
+            "top": [
+                {
+                    "item_id": "tw:1",
+                    "title": "卧槽，独立开发者把 Alma 全开源了🤣",
+                    "source": "twitter",
+                    "score": 99,
+                    "why_now": "多 Harness 等待提醒与跨设备接管案例。",
+                    "urls": ["https://t.co/short", "https://x.com/dev/status/1"],
+                },
+                {
+                    "item_id": "rss:2",
+                    "title": "Quoting Sholto Douglas, Anthropic",
+                    "source": "rss",
+                    "score": 94,
+                    "why_now": "Opus 5.6 自设约束与交接核验启示。",
+                    "urls": ["https://simonwillison.net/2026/Dec/26/sholto-douglas/"],
+                },
+            ],
+            "clusters": [
+                {
+                    "topic": "Alma 的多 Agent 管理与跨设备接管",
+                    "summary": "Alma 开放全平台源码与 500 篇事故复盘。",
+                    "item_ids": ["tw:1"],
+                },
+                {
+                    "topic": "SQLite 浏览器内清洗优化",
+                    "summary": "Datasette Edit 支持本地清洗 SQLite。",
+                    "item_ids": ["rss:9"],
+                },
+            ],
+            "convergences": [],
+        }
+
+        topics, bdate = build_riffle_topics_from_brief(brief_payload, limit=5)
+        self.assertEqual(bdate, "2026-12-26")
+        self.assertEqual(len(topics), 3)
+        # First topic upgraded from clickbait tweet to clean cluster topic, preferring non-t.co URL
+        self.assertIn("Alma 的多 Agent 管理与跨设备接管", topics[0]["title"])
+        self.assertNotIn("卧槽", topics[0]["title"])
+        self.assertEqual(topics[0]["url"], "https://x.com/dev/status/1")
+        self.assertEqual(topics[0]["source"], "riffle")
+        # Second topic keeps clean English title directly
+        self.assertEqual(topics[1]["title"], "Quoting Sholto Douglas, Anthropic")
+
+    def test_riffle_live_sync_rotation_redirect_guard_and_hn_fallback(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        state = {"mode": "ok"}
+
+        class FakeRiffleHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path != "/api/brief/latest":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if state["mode"] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://access.login.example/auth")
+                    self.end_headers()
+                    return
+                if state["mode"] == "error":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = json.dumps(
+                    {
+                        "available": True,
+                        "schema_version": 1,
+                        "date": "2026-12-26",
+                        "summary": "Daily AI engineering brief",
+                        "top": [
+                            {
+                                "item_id": "rss:101",
+                                "title": "Building reliable multi-device coding agents over LAN",
+                                "source": "rss",
+                                "score": 96,
+                                "why_now": "分离控制面与代码面，降低任务调度摩擦。",
+                                "urls": ["https://example.com/lan-agents"],
+                            },
+                            {
+                                "item_id": "rss:102",
+                                "title": "Why zero-debt diagnostic packages win first B2B deals",
+                                "source": "rss",
+                                "score": 91,
+                                "why_now": "固定低价只读体检包更容易破冰。",
+                                "urls": ["https://example.com/b2b-wedge"],
+                            },
+                        ],
+                        "clusters": [],
+                        "convergences": [],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        fake_riffle = HTTPServer(("127.0.0.1", 0), FakeRiffleHandler)
+        r_host, r_port = fake_riffle.server_address[:2]
+        t = threading.Thread(target=fake_riffle.serve_forever, daemon=True)
+        t.start()
+
+        r_srv = MokuServer(
+            host="127.0.0.1",
+            port=0,
+            data_dir=self.root / "data_riffle",
+            vault_dir=self.root / "vault_riffle",
+            riffle_config={"base_url": f"http://{r_host}:{r_port}", "sources": "riffle,hn"},
+            quiet=True,
+        )
+        try:
+            r_srv.start()
+            h, p = r_srv.address
+            r_base = f"http://{h}:{p}"
+
+            def r_get(subpath: str) -> dict:
+                with urllib.request.urlopen(f"{r_base}{subpath}", timeout=3) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # Explicit refresh syncs from Riffle
+            ref = r_get("/api/topics?refresh=1")
+            self.assertTrue(ref["ok"])
+            self.assertEqual(ref["source_used"], "riffle")
+            self.assertEqual(ref["brief_date"], "2026-12-26")
+            self.assertEqual(ref["fetched_count"], 2)
+
+            health = r_get("/health")
+            self.assertEqual(health["topic_sources"], "riffle+hn")
+            self.assertEqual(health["last_riffle_brief_date"], "2026-12-26")
+
+            # Mission rotation prioritizes synced Riffle topics
+            sources_seen = [r_get("/api/mission")["topic_source"] for _ in range(3)]
+            self.assertIn("riffle", sources_seen)
+
+            # When Riffle 302-redirects (e.g. expired Access token) or 503s, refresh falls back to HN cleanly
+            state["mode"] = "redirect"
+            with mock.patch(
+                "app.fetch_hn_topics",
+                return_value=[
+                    {"title": "Show HN: Fallback Topic After Redirect", "summary": "Fallback", "url": "", "source": "hn"}
+                ],
+            ):
+                ref_fb = r_get("/api/topics?refresh=1")
+                self.assertEqual(ref_fb["source_used"], "hn")
+                titles = [x["title"] for x in ref_fb["topics"]]
+                self.assertIn("Show HN: Fallback Topic After Redirect", titles)
+        finally:
+            r_srv.stop()
+            fake_riffle.shutdown()
+            fake_riffle.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

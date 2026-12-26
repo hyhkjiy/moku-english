@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Free English conversation topics pool (24 curated topics + Hacker News fetcher)."""
+"""English conversation topics pool (Riffle daily brief + Hacker News + 24 curated fallbacks)."""
 from __future__ import annotations
 
 import json
+import os
+import re
+import urllib.error
 import urllib.request
-from typing import Any
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlparse
 
 OPENER_VIBES: tuple[str, ...] = (
     "curious_friend",
@@ -164,6 +169,354 @@ FALLBACK_TOPICS: tuple[dict[str, str], ...] = (
 
 HN_TOP_URL = "https://hacker-news.firebaseio.com/v0/topstories.json"
 HN_ITEM_URL = "https://hacker-news.firebaseio.com/v0/item/{item_id}.json"
+
+_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf]+")
+_RAW_URL_RE = re.compile(r"https?://\S+")
+_NOISE_PREFIX_RE = re.compile(
+    r"^(?:@[A-Za-z0-9_]+\s+)*(?:卧槽|我靠|天哪|救命|绝了|wtf|omg|breaking)[！!？?，,：:\s]*",
+    re.IGNORECASE,
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            k = key.strip()
+            v = val.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            if k:
+                values[k] = v
+    except OSError:
+        return {}
+    return values
+
+
+def _normalize_topic_sources(raw: str) -> list[str]:
+    tokens = [t.strip().lower() for t in str(raw or "auto").split(",") if t.strip()]
+    if not tokens or "auto" in tokens:
+        return ["riffle", "hn"]
+    valid = [t for t in tokens if t in ("riffle", "hn", "builtin")]
+    return valid or ["hn"]
+
+
+def resolve_riffle_config(
+    repo_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve optional Riffle brief feed config without requiring private dependencies."""
+    src_env = dict(os.environ if env is None else env)
+    sources = _normalize_topic_sources(src_env.get("MOKU_TOPIC_SOURCES", "auto"))
+    out: dict[str, str] = {"sources": ",".join(sources)}
+    if "riffle" not in sources:
+        return out
+
+    file_values: dict[str, str] = {}
+    explicit_env_file = str(src_env.get("MOKU_RIFFLE_ENV_FILE", "")).strip()
+    if explicit_env_file.lower() in ("none", "off", "false", "0"):
+        cand_path = None
+    elif explicit_env_file:
+        cand_path = Path(explicit_env_file).expanduser()
+    elif repo_root is not None and not str(src_env.get("RIFFLE_URL", "")).strip():
+        sibling = repo_root.resolve().parent / "riffle" / ".env"
+        cand_path = sibling if sibling.is_file() else None
+    else:
+        cand_path = None
+
+    if cand_path is not None:
+        file_values = parse_env_file(cand_path)
+
+    base_url = str(src_env.get("RIFFLE_URL") or file_values.get("RIFFLE_URL") or "").strip().rstrip("/")
+    client_id = str(src_env.get("CF_ACCESS_CLIENT_ID") or file_values.get("CF_ACCESS_CLIENT_ID") or "").strip()
+    client_secret = str(
+        src_env.get("CF_ACCESS_CLIENT_SECRET") or file_values.get("CF_ACCESS_CLIENT_SECRET") or ""
+    ).strip()
+
+    if not base_url:
+        return out
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return out
+    if bool(client_id) != bool(client_secret):
+        return out
+
+    out["base_url"] = base_url
+    out["client_id"] = client_id
+    out["client_secret"] = client_secret
+    return out
+
+
+def strip_social_noise(text: str) -> str:
+    s = _RAW_URL_RE.sub(" ", str(text or ""))
+    s = _EMOJI_RE.sub(" ", s)
+    s = " ".join(s.split()).strip()
+    s = _NOISE_PREFIX_RE.sub("", s).strip()
+    s = re.sub(r"[！!？?]{2,}", "!", s)
+    return " ".join(s.split()).strip(" -·|，,。")
+
+
+def _is_mostly_english(text: str) -> bool:
+    ascii_alpha = sum(1 for ch in text if "A" <= ch <= "Z" or "a" <= ch <= "z")
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    total = ascii_alpha + cjk
+    if total == 0:
+        return True
+    return (ascii_alpha / total) >= 0.6
+
+
+def _pick_best_url(urls: Any) -> str:
+    if not isinstance(urls, list):
+        return ""
+    cleaned = [str(u).strip() for u in urls if isinstance(u, str) and str(u).strip().startswith(("http://", "https://"))]
+    for u in cleaned:
+        host = (urlparse(u).hostname or "").lower()
+        if host and host != "t.co":
+            return u[:300]
+    return cleaned[0][:300] if cleaned else ""
+
+
+def _rewrite_topics_to_english_via_llm(
+    candidates: list[dict[str, str]],
+    llm_config: Mapping[str, str] | None,
+    timeout: float = 8.0,
+) -> list[dict[str, str]] | None:
+    if not llm_config or not candidates:
+        return None
+    api_key = str(llm_config.get("api_key") or "").strip()
+    if not api_key:
+        return None
+    endpoint = str(llm_config.get("base_url") or "https://api.modelbest.cn/v1").rstrip("/") + "/chat/completions"
+    model = str(llm_config.get("model") or "MiniCPM5-15B-A2.5B").strip()
+    compact = [
+        {"idx": i, "headline": c["headline"][:100], "why": c["why"][:140]}
+        for i, c in enumerate(candidates)
+    ]
+    prompt = (
+        "Turn each tech/indie-dev reading brief item below into ONE lively, natural English conversation starter "
+        "for a daily spoken English session (under 110 chars, punchy question or hot-take prompt, NO emojis). "
+        "Return ONLY a JSON array of objects: [{\"idx\": 0, \"title\": \"...\"}].\n\n"
+        f"Items:\n{json.dumps(compact, ensure_ascii=False)}"
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Output strict JSON array only, no markdown fences."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 360,
+        "temperature": 0.4,
+    }
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        raw = str(choices[0].get("message", {}).get("content") or "").strip()
+        start, end = raw.find("["), raw.rfind("]")
+        if start == -1 or end <= start:
+            return None
+        arr = json.loads(raw[start : end + 1])
+        if not isinstance(arr, list):
+            return None
+        by_idx = {
+            int(row["idx"]): strip_social_noise(str(row["title"]))
+            for row in arr
+            if isinstance(row, dict) and isinstance(row.get("idx"), int) and str(row.get("title") or "").strip()
+        }
+        if not by_idx:
+            return None
+        merged: list[dict[str, str]] = []
+        for idx, cand in enumerate(candidates):
+            en_title = by_idx.get(idx)
+            if en_title and _is_mostly_english(en_title):
+                merged.append(
+                    {
+                        "title": en_title[:135],
+                        "summary": cand["summary"],
+                        "url": cand["url"],
+                        "source": "riffle",
+                    }
+                )
+            else:
+                merged.append(cand["fallback_topic"])
+        return merged
+    except Exception:
+        return None
+
+
+def build_riffle_topics_from_brief(
+    payload: Mapping[str, Any],
+    limit: int = 5,
+    llm_config: Mapping[str, str] | None = None,
+    timeout: float = 8.0,
+) -> tuple[list[dict[str, str]], str]:
+    """Convert a Riffle /api/brief/latest JSON payload into clean Moku conversation topics."""
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != 1:
+        return [], ""
+    brief_date = str(payload.get("date") or "").strip()
+    date_tag = f" ({brief_date})" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", brief_date) else ""
+
+    clusters = payload.get("clusters") if isinstance(payload.get("clusters"), list) else []
+    cluster_by_item: dict[str, Mapping[str, Any]] = {}
+    for cl in clusters:
+        if not isinstance(cl, Mapping):
+            continue
+        for iid in cl.get("item_ids") or []:
+            if isinstance(iid, str) and iid not in cluster_by_item:
+                cluster_by_item[iid] = cl
+
+    candidates: list[dict[str, Any]] = []
+    seen_headlines: set[str] = set()
+    used_cluster_topics: set[str] = set()
+
+    top_items = payload.get("top") if isinstance(payload.get("top"), list) else []
+    for item in top_items:
+        if len(candidates) >= limit or not isinstance(item, Mapping):
+            break
+        item_id = str(item.get("item_id") or "").strip()
+        raw_title = strip_social_noise(str(item.get("title") or ""))
+        matched_cluster = cluster_by_item.get(item_id)
+        cluster_topic = strip_social_noise(str((matched_cluster or {}).get("topic") or ""))
+        if cluster_topic:
+            used_cluster_topics.add(cluster_topic.lower())
+
+        # Prefer clean English headline as-is; replace noisy Chinese social clickbait with Riffle's editorial cluster topic
+        if raw_title and _is_mostly_english(raw_title) and len(raw_title) >= 12:
+            headline = raw_title
+        elif cluster_topic:
+            headline = cluster_topic
+        else:
+            headline = raw_title
+        if not headline or headline.lower() in seen_headlines:
+            continue
+        seen_headlines.add(headline.lower())
+
+        why = strip_social_noise(
+            str(item.get("why_now") or (matched_cluster or {}).get("summary") or payload.get("summary") or "")
+        )
+        url = _pick_best_url(item.get("urls"))
+        if _is_mostly_english(headline):
+            det_title = headline[:135]
+        else:
+            det_title = f"Today's Riffle pick: {headline[:86]} — explain it in English!"[:135]
+
+        if why:
+            summary = f"Riffle 简报{date_tag} · {why}"[:175]
+        else:
+            summary = f"Riffle 简报{date_tag} · Share your reaction in 2–3 simple English sentences."[:175]
+
+        candidates.append(
+            {
+                "headline": headline,
+                "why": why,
+                "url": url,
+                "summary": summary,
+                "fallback_topic": {
+                    "title": det_title,
+                    "summary": summary,
+                    "url": url,
+                    "source": "riffle",
+                },
+            }
+        )
+
+    for cl in clusters:
+        if len(candidates) >= limit or not isinstance(cl, Mapping):
+            break
+        ctopic = strip_social_noise(str(cl.get("topic") or ""))
+        if not ctopic or ctopic.lower() in used_cluster_topics or ctopic.lower() in seen_headlines:
+            continue
+        seen_headlines.add(ctopic.lower())
+        csum = strip_social_noise(str(cl.get("summary") or ""))
+        det_title = (
+            ctopic[:135]
+            if _is_mostly_english(ctopic)
+            else f"Today's Riffle pick: {ctopic[:86]} — explain it in English!"[:135]
+        )
+        summary = (
+            f"Riffle 简报{date_tag} · {csum}"[:175]
+            if csum
+            else f"Riffle 简报{date_tag} · Share what stands out to you in plain English."[:175]
+        )
+        candidates.append(
+            {
+                "headline": ctopic,
+                "why": csum,
+                "url": "",
+                "summary": summary,
+                "fallback_topic": {
+                    "title": det_title,
+                    "summary": summary,
+                    "url": "",
+                    "source": "riffle",
+                },
+            }
+        )
+
+    if not candidates:
+        return [], brief_date
+
+    needs_en_rewrite = any(not _is_mostly_english(c["headline"]) for c in candidates)
+    if needs_en_rewrite:
+        rewritten = _rewrite_topics_to_english_via_llm(candidates, llm_config=llm_config, timeout=timeout)
+        if rewritten:
+            return rewritten[:limit], brief_date
+
+    return [c["fallback_topic"] for c in candidates[:limit]], brief_date
+
+
+def fetch_riffle_topics(
+    riffle_config: Mapping[str, Any] | None,
+    limit: int = 5,
+    timeout: float = 6.0,
+    llm_config: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, str]], str]:
+    """Fetch latest Riffle brief topics; returns ([], '') cleanly if unconfigured or unreachable."""
+    if not riffle_config:
+        return [], ""
+    base_url = str(riffle_config.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        return [], ""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "moku-english/0.3",
+    }
+    client_id = str(riffle_config.get("client_id") or "").strip()
+    client_secret = str(riffle_config.get("client_secret") or "").strip()
+    if base_url.startswith("https://") and client_id and client_secret:
+        headers["CF-Access-Client-Id"] = client_id
+        headers["CF-Access-Client-Secret"] = client_secret
+
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        req = urllib.request.Request(f"{base_url}/api/brief/latest", headers=headers, method="GET")
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "application/json" not in ctype:
+                return [], ""
+            payload = json.loads(resp.read().decode("utf-8"))
+        return build_riffle_topics_from_brief(payload, limit=limit, llm_config=llm_config, timeout=min(8.0, timeout + 2.0))
+    except Exception:
+        return [], ""
 
 
 def _fetch_json(url: str, timeout: float) -> Any:

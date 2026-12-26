@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import socket
@@ -21,7 +22,7 @@ if str(SERVER_DIR) not in sys.path:
 
 from llm import extract_vocab_cards_from_turns, generate_review_notes
 from storage import MokuStore
-from topics import fetch_hn_topics
+from topics import fetch_hn_topics, fetch_riffle_topics, resolve_riffle_config
 from web_ui import render_index_html
 
 PLACEHOLDER_TOKEN = "change-me-to-a-random-token"
@@ -82,6 +83,9 @@ def _make_handler(
     auth_token: str,
     llm_config: dict[str, str],
     get_server_port,
+    refresh_topics_fn,
+    maybe_daily_sync_fn,
+    riffle_enabled: bool,
     quiet: bool,
 ):
     eff_token = _effective_auth_token(auth_token)
@@ -194,7 +198,10 @@ def _make_handler(
                 return
 
             if path == "/health":
-                self._send_json(200, store.health())
+                health = store.health()
+                health["topic_sources"] = "riffle+hn" if riffle_enabled else "hn"
+                health["last_riffle_brief_date"] = store.get_meta("last_riffle_brief_date") or ""
+                self._send_json(200, health)
                 return
 
             if path.startswith("/api/") and not self._is_authorized():
@@ -202,6 +209,7 @@ def _make_handler(
                 return
 
             if path == "/api/mission":
+                maybe_daily_sync_fn()
                 self._send_json(200, store.get_mission())
                 return
 
@@ -239,11 +247,17 @@ def _make_handler(
 
             if path == "/api/topics":
                 if qs.get("refresh", ["0"])[0] == "1":
-                    fetched = fetch_hn_topics(limit=5)
-                    topics = store.upsert_topics(fetched, activate_first=False)
+                    self._send_json(200, refresh_topics_fn(activate_first=False))
                 else:
-                    topics = store.list_topics()
-                self._send_json(200, {"ok": True, "topics": topics})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "topics": store.list_topics(),
+                            "riffle_enabled": riffle_enabled,
+                            "last_riffle_brief_date": store.get_meta("last_riffle_brief_date") or "",
+                        },
+                    )
                 return
 
             if path == "/api/pairing":
@@ -485,6 +499,7 @@ class MokuServer:
         vault_dir: Path | None = None,
         auth_token: str = "",
         llm_config: dict[str, str] | None = None,
+        riffle_config: dict[str, str] | None = None,
         quiet: bool = False,
     ) -> None:
         self.host = host
@@ -496,9 +511,89 @@ class MokuServer:
         )
         self.auth_token = auth_token
         self.llm_config = llm_config or {}
+        self.riffle_config = dict(riffle_config or {})
         self.quiet = quiet
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._sync_lock = threading.Lock()
+        self._sync_inflight = False
+
+    @property
+    def riffle_enabled(self) -> bool:
+        sources = [s.strip() for s in str(self.riffle_config.get("sources") or "").split(",") if s.strip()]
+        has_url = bool(str(self.riffle_config.get("base_url") or "").strip())
+        return has_url and (not sources or "riffle" in sources)
+
+    def refresh_topics(self, activate_first: bool = False) -> dict[str, Any]:
+        raw_sources = str(self.riffle_config.get("sources") or ("riffle,hn" if self.riffle_enabled else "hn"))
+        sources = [s.strip().lower() for s in raw_sources.split(",") if s.strip()] or ["hn"]
+        today_str = dt.date.today().isoformat()
+
+        if "riffle" in sources and self.riffle_enabled:
+            riffle_items, brief_date = fetch_riffle_topics(
+                self.riffle_config,
+                limit=5,
+                llm_config=self.llm_config,
+            )
+            if riffle_items:
+                current = self.store.list_topics()
+                active = next((t for t in current if t.get("active")), None)
+                should_activate = bool(activate_first and (active is None or active.get("source") != "custom"))
+                topics = self.store.upsert_topics(riffle_items, activate_first=should_activate)
+                self.store.set_meta("last_riffle_sync_date", today_str)
+                if brief_date:
+                    self.store.set_meta("last_riffle_brief_date", brief_date)
+                return {
+                    "ok": True,
+                    "topics": topics,
+                    "source_used": "riffle",
+                    "brief_date": brief_date,
+                    "fetched_count": len(riffle_items),
+                    "riffle_enabled": True,
+                }
+
+        if "hn" in sources or "riffle" in sources:
+            fetched = fetch_hn_topics(limit=5)
+            topics = self.store.upsert_topics(fetched, activate_first=False)
+            return {
+                "ok": True,
+                "topics": topics,
+                "source_used": "hn",
+                "brief_date": "",
+                "fetched_count": len(fetched),
+                "riffle_enabled": self.riffle_enabled,
+            }
+
+        return {
+            "ok": True,
+            "topics": self.store.list_topics(),
+            "source_used": "builtin",
+            "brief_date": "",
+            "fetched_count": 0,
+            "riffle_enabled": self.riffle_enabled,
+        }
+
+    def _maybe_schedule_daily_riffle_sync(self) -> None:
+        if not self.riffle_enabled:
+            return
+        today_str = dt.date.today().isoformat()
+        if self.store.get_meta("last_riffle_sync_date") == today_str:
+            return
+        with self._sync_lock:
+            if self._sync_inflight or self.store.get_meta("last_riffle_sync_date") == today_str:
+                return
+            self._sync_inflight = True
+
+        def worker() -> None:
+            try:
+                self.refresh_topics(activate_first=True)
+            except Exception:
+                pass
+            finally:
+                with self._sync_lock:
+                    self._sync_inflight = False
+
+        threading.Thread(target=worker, daemon=True, name="moku-riffle-daily-sync").start()
 
     @property
     def address(self) -> tuple[str, int]:
@@ -515,12 +610,16 @@ class MokuServer:
             auth_token=self.auth_token,
             llm_config=self.llm_config,
             get_server_port=lambda: self.address[1],
+            refresh_topics_fn=self.refresh_topics,
+            maybe_daily_sync_fn=self._maybe_schedule_daily_riffle_sync,
+            riffle_enabled=self.riffle_enabled,
             quiet=self.quiet,
         )
         self._server = _ReusableThreadingHTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         self._thread.start()
         time.sleep(0.01)
+        self._maybe_schedule_daily_riffle_sync()
 
     def stop(self) -> None:
         srv, thr = self._server, self._thread
@@ -554,6 +653,7 @@ def main() -> int:
         "api_key": os.environ.get("LLM_API_KEY", ""),
         "model": os.environ.get("LLM_MODEL", "MiniCPM5-15B-A2.5B"),
     }
+    riffle_cfg = resolve_riffle_config(REPO_ROOT)
     server = MokuServer(
         host=args.host,
         port=args.port,
@@ -561,12 +661,14 @@ def main() -> int:
         vault_dir=args.vault_dir,
         auth_token=os.environ.get("MOKU_AUTH_TOKEN", ""),
         llm_config=llm_cfg,
+        riffle_config=riffle_cfg,
         quiet=args.quiet,
     )
     server.start()
     h, p = server.address
+    src_mode = "riffle+hn" if server.riffle_enabled else riffle_cfg.get("sources", "hn")
     print(f"[moku-server] listening on http://{h}:{p} (LAN: http://{detect_lan_ip()}:{p})", flush=True)
-    print(f"[moku-server] data={args.data_dir} vault={args.vault_dir}", flush=True)
+    print(f"[moku-server] data={args.data_dir} vault={args.vault_dir} topics={src_mode}", flush=True)
     try:
         while True:
             time.sleep(1.0)
